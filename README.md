@@ -64,6 +64,21 @@ reversibility with `python -m alembic downgrade base` followed by
 `python -m alembic upgrade head` using the virtual environment's Python.
 Future schema changes will use reviewed migrations rather than `create_all()`.
 
-The database test is skipped unless `RUN_DB_TESTS=1`; when enabled it requires
+The database tests are skipped unless `RUN_DB_TESTS=1`; when enabled they require
 real PostgreSQL and the applied baseline. Other tests need no database.
 `/health` remains application liveness only.
+
+## Accounts
+
+`POST /auth/register` accepts JSON such as
+`{"username":"demo_user","password":"example-password-123!"}` and returns a
+public user ID and username. Use a unique password for actual local accounts.
+Usernames are trimmed, lowercased, and restricted to 3–50 ASCII letters, digits,
+or underscores. Passwords must contain 12–128 characters and are stored as
+Argon2 hashes through pwdlib. Passwords and hashes are excluded from responses.
+Duplicate normalized usernames return 409; invalid input returns 422 without
+echoing submitted values. The database enforces uniqueness.
+
+Apply migration `0002` with `alembic upgrade head` before using registration.
+The PostgreSQL account tests wrap each test in a transaction and roll it back,
+including commits made by endpoint handlers. They do not retain test accounts.

@@ -3,6 +3,7 @@ from sqlalchemy.pool import NullPool
 
 from app.config import database_url
 from app.database import Base
+from app import models
 from sqlalchemy import create_engine
 
 if context.is_offline_mode():
