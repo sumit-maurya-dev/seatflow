@@ -15,3 +15,11 @@ def database_url() -> URL:
     if url.drivername != "postgresql+psycopg" or not url.host or not url.database or not url.username:
         raise ValueError("DATABASE_URL must use postgresql+psycopg://user:password@host:port/database")
     return url
+
+
+def jwt_secret() -> str:
+    load_dotenv()
+    key = os.getenv("JWT_SECRET_KEY", "")
+    if len(key) < 32:
+        raise ValueError("Set JWT_SECRET_KEY to a random secret of at least 32 characters in .env")
+    return key

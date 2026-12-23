@@ -8,6 +8,11 @@ from app.database import get_engine, get_session
 from app.main import app
 
 
+@pytest.fixture(autouse=True)
+def auth_key(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-only-key-not-for-real-use-1234567890")
+
+
 @pytest.fixture
 def db_session():
     if os.getenv("RUN_DB_TESTS") != "1":

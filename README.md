@@ -1,9 +1,9 @@
 # SeatFlow
 
 An event-ticket booking backend built with Python and FastAPI. Currently it
-provides a health endpoint, local PostgreSQL configuration, and Alembic migration
-infrastructure. Accounts and booking are not implemented yet. All current
-functionality runs locally without paid services.
+provides registration, login, authenticated identity, a health endpoint, local
+PostgreSQL configuration, and Alembic migrations. Events and booking are not
+implemented yet. All current functionality runs locally without paid services.
 
 ## Setup
 
@@ -12,6 +12,7 @@ Use Python 3.13. From the project directory, in PowerShell:
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+# Complete the .env configuration below before starting the server.
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
@@ -65,7 +66,7 @@ reversibility with `python -m alembic downgrade base` followed by
 Future schema changes will use reviewed migrations rather than `create_all()`.
 
 The database tests are skipped unless `RUN_DB_TESTS=1`; when enabled they require
-real PostgreSQL and the applied baseline. Other tests need no database.
+real PostgreSQL and migrations applied through head. Other tests need no database.
 `/health` remains application liveness only.
 
 ## Accounts
@@ -82,3 +83,27 @@ echoing submitted values. The database enforces uniqueness.
 Apply migration `0002` with `alembic upgrade head` before using registration.
 The PostgreSQL account tests wrap each test in a transaction and roll it back,
 including commits made by endpoint handlers. They do not retain test accounts.
+
+## Login and authenticated requests
+
+Set `JWT_SECRET_KEY` in private `.env` before starting the API. Generate it with
+`python -c "import secrets; print(secrets.token_hex(32))"`. There is no default
+key; startup rejects keys shorter than 32 characters. Tests use an isolated test
+key supplied by their fixture. Never use that key for real accounts.
+
+`POST /auth/token` accepts form fields `username` and `password` (not JSON).
+It returns `access_token` and `token_type: bearer`. Send subsequent requests to
+`GET /auth/me` with `Authorization: Bearer <access_token>`. In `/docs`, register
+an account, then use **Authorize** with its username and password to try `/auth/me`.
+
+Access tokens expire after 15 minutes. PyJWT verifies the signature, expiry,
+issuer, audience, and required claims. The current-user dependency also checks
+that the user still exists in PostgreSQL. Incorrect credentials return a generic
+401 with a Bearer challenge. Unknown usernames still perform a dummy password
+verification. All account endpoints omit password hashes from responses.
+
+This local demo has no refresh tokens, logout/revocation list, password reset,
+account verification, or rate limiting. Treat tokens like passwords; use HTTPS
+before sending real credentials beyond localhost. Rotating the signing key
+invalidates existing access tokens. Registration is public, and duplicate names
+are reported explicitly. No organizer roles or event permissions exist yet.

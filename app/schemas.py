@@ -18,3 +18,8 @@ class UserResponse(BaseModel):
 
     id: UUID
     username: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"

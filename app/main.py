@@ -1,10 +1,20 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.accounts import router
+from app.config import jwt_secret
 
-app = FastAPI(title="SeatFlow")
+
+@asynccontextmanager
+async def lifespan(app):
+    jwt_secret()
+    yield
+
+
+app = FastAPI(title="SeatFlow", lifespan=lifespan)
 app.include_router(router)
 
 
