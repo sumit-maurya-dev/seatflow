@@ -12,6 +12,6 @@ def test_postgresql_connection_and_migration():
     try:
         with engine.connect() as connection:
             assert connection.scalar(text("SELECT 1")) == 1
-            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0002"
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0003"
     finally:
         engine.dispose()

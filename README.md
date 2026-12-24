@@ -1,9 +1,9 @@
 # SeatFlow
 
 An event-ticket booking backend built with Python and FastAPI. Currently it
-provides registration, login, authenticated identity, a health endpoint, local
-PostgreSQL configuration, and Alembic migrations. Events and booking are not
-implemented yet. All current functionality runs locally without paid services.
+provides accounts, organizer-owned events, a health endpoint, local PostgreSQL,
+and Alembic migrations. Seats and booking are not implemented yet. All current
+functionality runs locally without paid services.
 
 ## Setup
 
@@ -106,4 +106,38 @@ This local demo has no refresh tokens, logout/revocation list, password reset,
 account verification, or rate limiting. Treat tokens like passwords; use HTTPS
 before sending real credentials beyond localhost. Rotating the signing key
 invalidates existing access tokens. Registration is public, and duplicate names
-are reported explicitly. No organizer roles or event permissions exist yet.
+are reported explicitly. There is no separate organizer role: any signed-in
+account may organize an event and may edit only its own events.
+
+## Events
+
+Apply migrations through `0003` with `alembic upgrade head` before using events.
+
+| Method | Path | Access |
+| --- | --- | --- |
+| POST | `/events` | Signed-in user becomes the organizer; returns 201 |
+| GET | `/events?limit=20&offset=0` | Public list, ordered by start time then ID |
+| GET | `/events/{id}` | Public event detail |
+| PUT | `/events/{id}` | Organizer only; replaces editable fields |
+
+Creation and update use this JSON body:
+
+```json
+{
+  "title": "College workshop",
+  "venue": "Main hall",
+  "starts_at": "2030-06-01T14:00:00+05:30"
+}
+```
+
+Title and venue are trimmed and must have 1–200 characters. The start time must
+include a timezone; PostgreSQL stores the instant as a timezone-aware timestamp.
+Past dates are allowed. Each event describes one occurrence. There are no seats
+or prices yet. Responses include the event ID and organizer ID; usernames and
+password hashes are not exposed. Clients cannot set or transfer ownership.
+
+Missing authentication returns 401, another organizer's edit returns 403,
+missing events return 404, and invalid IDs/input return 422. Unknown body fields
+are rejected. List limits are 1–100, with nonnegative offsets. PostgreSQL enforces
+the organizer reference and nonblank title/venue. Event deletion and organizer
+role administration are outside the current API.

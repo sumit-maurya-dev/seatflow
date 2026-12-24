@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 
 class Registration(BaseModel):
@@ -23,3 +23,18 @@ class UserResponse(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+
+
+class EventInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    title: str = Field(min_length=1, max_length=200)
+    venue: str = Field(min_length=1, max_length=200)
+    starts_at: AwareDatetime
+
+
+class EventResponse(EventInput):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    organizer_id: UUID
