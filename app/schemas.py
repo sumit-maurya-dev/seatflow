@@ -1,3 +1,4 @@
+from typing import Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, field_validator
@@ -38,3 +39,23 @@ class EventResponse(EventInput):
 
     id: UUID
     organizer_id: UUID
+
+
+class SeatInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1, max_length=20, pattern=r"^[A-Z0-9][A-Z0-9_-]{0,19}$")
+    price_minor: int = Field(strict=True, ge=0, le=2_147_483_647)
+    currency: Literal["INR"] = "INR"
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def normalize_label(cls, value):
+        return value.strip().upper() if isinstance(value, str) else value
+
+
+class SeatResponse(SeatInput):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    event_id: UUID

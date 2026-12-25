@@ -10,19 +10,6 @@ from app.models import Event
 EVENT = {"title": "College workshop", "venue": "Main hall", "starts_at": "2030-06-01T14:00:00+05:30"}
 
 
-@pytest.fixture
-def organizers(client):
-    accounts = []
-    for username in ("event_owner", "other_organizer"):
-        payload = {"username": username, "password": "event-test-password-123!"}
-        registered = client.post("/auth/register", json=payload)
-        assert registered.status_code == 201
-        login = client.post("/auth/token", data=payload)
-        assert login.status_code == 200
-        accounts.append((registered.json()["id"], {"Authorization": "Bearer " + login.json()["access_token"]}))
-    return accounts
-
-
 def test_create_public_detail_and_owner_update(client, organizers, db_session):
     owner_id, headers = organizers[0]
     response = client.post("/events", json={**EVENT, "title": " College workshop "}, headers=headers)

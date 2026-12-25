@@ -1,8 +1,8 @@
 # SeatFlow
 
 An event-ticket booking backend built with Python and FastAPI. Currently it
-provides accounts, organizer-owned events, a health endpoint, local PostgreSQL,
-and Alembic migrations. Seats and booking are not implemented yet. All current
+provides accounts, organizer-owned events, fixed-price seats, a health endpoint,
+local PostgreSQL, and Alembic migrations. Booking is not implemented yet. All current
 functionality runs locally without paid services.
 
 ## Setup
@@ -132,8 +132,8 @@ Creation and update use this JSON body:
 
 Title and venue are trimmed and must have 1–200 characters. The start time must
 include a timezone; PostgreSQL stores the instant as a timezone-aware timestamp.
-Past dates are allowed. Each event describes one occurrence. There are no seats
-or prices yet. Responses include the event ID and organizer ID; usernames and
+Past dates are allowed. Each event describes one occurrence.
+Responses include the event ID and organizer ID; usernames and
 password hashes are not exposed. Clients cannot set or transfer ownership.
 
 Missing authentication returns 401, another organizer's edit returns 403,
@@ -141,3 +141,32 @@ missing events return 404, and invalid IDs/input return 422. Unknown body fields
 are rejected. List limits are 1–100, with nonnegative offsets. PostgreSQL enforces
 the organizer reference and nonblank title/venue. Event deletion and organizer
 role administration are outside the current API.
+
+## Event seats and prices
+
+Apply migration `0004` with `alembic upgrade head`. The event organizer can add
+one seat at a time through `POST /events/{event_id}/seats`, with a Bearer token:
+
+```json
+{"label":"A1","price_minor":12500,"currency":"INR"}
+```
+
+`price_minor` is an integer number of paise: `12500` means INR 125.00.
+The accepted range is 0–2,147,483,647; zero represents a free seat. Floats,
+numeric strings, booleans, negative values, and null are rejected. INR is the
+only currency; omitting `currency` defaults to INR. Prices are fixed at creation:
+there are no seat update or delete endpoints.
+
+Labels are trimmed and uppercased, with 1–20 ASCII letters, digits, underscores,
+or hyphens; the first character must be a letter or digit. Labels are unique
+within an event, so `a1` and `A1` conflict there but can exist at different events.
+PostgreSQL enforces this uniqueness, label format, nonnegative integer price,
+INR currency, required fields, and the event foreign key. Events with seats
+cannot be deleted through direct SQL without first handling their seats.
+
+Success returns 201 with the seat ID, event ID, normalized label, price, and
+currency. Missing authentication returns 401, another organizer receives 403,
+missing events return 404, duplicate labels return 409, and invalid input returns
+422. Clients cannot choose the event through the body. A duplicate insert rolls
+back without changing the original seat or price. There is no seat-availability
+endpoint or allocation/hold behavior yet.

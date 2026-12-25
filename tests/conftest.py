@@ -34,3 +34,16 @@ def client(db_session):
             yield test_client
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def organizers(client):
+    accounts = []
+    for username in ("event_owner", "other_organizer"):
+        payload = {"username": username, "password": "event-test-password-123!"}
+        registered = client.post("/auth/register", json=payload)
+        assert registered.status_code == 201
+        login = client.post("/auth/token", data=payload)
+        assert login.status_code == 200
+        accounts.append((registered.json()["id"], {"Authorization": "Bearer " + login.json()["access_token"]}))
+    return accounts
