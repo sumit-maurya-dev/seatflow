@@ -59,3 +59,8 @@ class SeatResponse(SeatInput):
 
     id: UUID
     event_id: UUID
+
+
+class SeatAvailabilityResponse(SeatResponse):
+    # All configured seats are available until allocation records are introduced.
+    available: bool = True

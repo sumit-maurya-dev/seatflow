@@ -92,3 +92,48 @@ def test_postgresql_enforces_unique_label_and_restricts_event_deletion(db_sessio
     with pytest.raises(IntegrityError):
         with db_session.begin_nested():
             db_session.execute(delete(Event).where(Event.id == event_id))
+
+
+def test_availability_is_public_read_only_and_preserves_seat_details(client, organizers, event, db_session):
+    path = f"/events/{event['id']}/seats"
+    seat = client.post(path, json=SEAT, headers=organizers[0][1]).json()
+    before = db_session.scalar(select(func.count()).select_from(EventSeat))
+    for _ in range(2):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == [{**seat, "available": True}]
+    assert db_session.scalar(select(func.count()).select_from(EventSeat)) == before
+    db_session.expire_all()
+    stored = db_session.get(EventSeat, UUID(seat["id"]))
+    assert stored.price_minor == seat["price_minor"] and stored.label == seat["label"]
+
+
+def test_availability_scopes_seats_to_event(client, organizers, event):
+    headers = organizers[0][1]
+    other = client.post("/events", json={"title": "Other event", "venue": "Other hall", "starts_at": "2030-06-02T10:00:00Z"}, headers=headers).json()
+    own = client.post(f"/events/{event['id']}/seats", json=SEAT, headers=headers).json()
+    assert client.post(f"/events/{other['id']}/seats", json=SEAT, headers=headers).status_code == 201
+    assert client.get(f"/events/{event['id']}/seats").json() == [{**own, "available": True}]
+
+
+def test_availability_empty_missing_and_invalid_event(client, event):
+    assert client.get(f"/events/{event['id']}/seats").json() == []
+    assert client.get(f"/events/{uuid4()}/seats").status_code == 404
+    assert client.get("/events/not-a-uuid/seats").status_code == 422
+
+
+def test_availability_orders_labels_and_paginates(client, organizers, event):
+    path = f"/events/{event['id']}/seats"
+    headers = organizers[0][1]
+    for label in ("B1", "A2", "A10", "A1"):
+        assert client.post(path, json={**SEAT, "label": label}, headers=headers).status_code == 201
+    assert [seat["label"] for seat in client.get(path).json()] == ["A1", "A10", "A2", "B1"]
+    page = client.get(path, params={"limit": 2, "offset": 1})
+    assert [seat["label"] for seat in page.json()] == ["A10", "A2"]
+    assert client.get(path, params={"offset": 4}).json() == []
+
+
+@pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 101}, {"offset": -1}, {"limit": "invalid"}])
+def test_availability_rejects_invalid_pagination(client, event, params):
+    assert client.get(f"/events/{event['id']}/seats", params=params).status_code == 422

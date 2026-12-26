@@ -1,16 +1,34 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_session
 from app.models import Event, EventSeat, User
-from app.schemas import SeatInput, SeatResponse
+from app.schemas import SeatAvailabilityResponse, SeatInput, SeatResponse
 from app.security import get_current_user
 
 router = APIRouter(prefix="/events", tags=["seats"])
+
+
+@router.get("/{event_id}/seats", response_model=list[SeatAvailabilityResponse])
+def seat_availability(
+    event_id: UUID,
+    response: Response,
+    session: Annotated[Session, Depends(get_session)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    if session.get(Event, event_id) is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    response.headers["Cache-Control"] = "no-store"
+    return session.scalars(
+        select(EventSeat).where(EventSeat.event_id == event_id)
+        .order_by(EventSeat.label, EventSeat.id).limit(limit).offset(offset)
+    ).all()
 
 
 @router.post("/{event_id}/seats", response_model=SeatResponse, status_code=201)

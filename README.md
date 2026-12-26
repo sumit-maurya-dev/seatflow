@@ -168,5 +168,20 @@ Success returns 201 with the seat ID, event ID, normalized label, price, and
 currency. Missing authentication returns 401, another organizer receives 403,
 missing events return 404, duplicate labels return 409, and invalid input returns
 422. Clients cannot choose the event through the body. A duplicate insert rolls
-back without changing the original seat or price. There is no seat-availability
-endpoint or allocation/hold behavior yet.
+back without changing the original seat or price.
+
+## Read-only seat availability
+
+`GET /events/{event_id}/seats?limit=20&offset=0` is public and returns seat
+details plus `available`. All configured seats currently have `available: true`:
+holds, allocations, bookings, and payments are not implemented. An existing
+event without seats returns `[]`; a missing event returns 404. Invalid event
+IDs and pagination return 422. Limits are 1–100 with nonnegative offsets, sorted
+lexically by label then seat ID (for example A1, A10, A2). Responses use
+`Cache-Control: no-store`.
+
+Reading availability does not reserve a seat or promise a later allocation.
+See [the booking state contract](docs/booking-states.md) for the current schema,
+planned hold/booking/payment transitions, expiry and late-payment policy, and
+the tests required before those guarantees can be claimed. No new migration is
+needed for this read endpoint; schema head remains `0004`.
