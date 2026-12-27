@@ -173,8 +173,8 @@ back without changing the original seat or price.
 ## Read-only seat availability
 
 `GET /events/{event_id}/seats?limit=20&offset=0` is public and returns seat
-details plus `available`. All configured seats currently have `available: true`:
-holds, allocations, bookings, and payments are not implemented. An existing
+details plus `available`, derived from current holds and database time. A live
+hold makes its seat unavailable; an unallocated or expired seat is available. An existing
 event without seats returns `[]`; a missing event returns 404. Invalid event
 IDs and pagination return 422. Limits are 1–100 with nonnegative offsets, sorted
 lexically by label then seat ID (for example A1, A10, A2). Responses use
@@ -183,5 +183,33 @@ lexically by label then seat ID (for example A1, A10, A2). Responses use
 Reading availability does not reserve a seat or promise a later allocation.
 See [the booking state contract](docs/booking-states.md) for the current schema,
 planned hold/booking/payment transitions, expiry and late-payment policy, and
-the tests required before those guarantees can be claimed. No new migration is
-needed for this read endpoint; schema head remains `0004`.
+the tests required before those guarantees can be claimed. Schema head is `0005`.
+
+## Single-seat holds
+
+Apply `alembic upgrade head`, then send an authenticated
+`POST /events/{event_id}/seats/{seat_id}/holds` with JSON `{}`. Any signed-in
+customer may hold a seat, including at another organizer's event. Ownership
+comes from authentication. The server fixes the duration at five minutes from
+PostgreSQL time sampled after locking the seat row. Clients cannot supply
+customer IDs, expiry, or seat lists.
+
+Success returns 201 with hold ID, customer/event IDs, stored state, created/expiry
+timestamps, and a one-element `seats` array containing the seat ID and its fixed
+price/currency snapshot. `GET /holds/{hold_id}` requires the owning customer;
+other customers and missing holds receive 404. Missing authentication returns
+401, invalid IDs/input 422, missing seat/event combinations 404, and an already
+live allocation 409. Repeating creation is not idempotent and cannot extend a hold.
+
+SELECT FOR UPDATE serializes competing requests for the same seat. Hold history,
+price snapshots, and the current allocation pointer commit or roll back together.
+At or after expiry, another request may mark the old hold EXPIRED and replace its
+allocation under the same lock. Reads do not clean up state, so an elapsed hold
+can still report stored state ACTIVE while its deadline makes it ineffective.
+No background cleanup, multi-seat holds, cancellation, checkout, or payments
+exist yet. Availability remains advisory and cannot guarantee a later hold.
+
+The PostgreSQL concurrency tests create a disposable database, requiring the
+test database user to have CREATEDB permission (the local Compose user does).
+They use independent committed connections and observe actual lock blocking;
+ordinary rollback/savepoint fixtures alone would not test competing transactions.

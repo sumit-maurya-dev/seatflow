@@ -2,12 +2,12 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_session
-from app.models import Event, EventSeat, User
+from app.models import Event, EventSeat, Hold, User
 from app.schemas import SeatAvailabilityResponse, SeatInput, SeatResponse
 from app.security import get_current_user
 
@@ -25,10 +25,14 @@ def seat_availability(
     if session.get(Event, event_id) is None:
         raise HTTPException(status_code=404, detail="Event not found")
     response.headers["Cache-Control"] = "no-store"
-    return session.scalars(
-        select(EventSeat).where(EventSeat.event_id == event_id)
+    available = or_(Hold.id.is_(None), Hold.state == "EXPIRED",
+                    and_(Hold.state == "ACTIVE", Hold.expires_at <= func.statement_timestamp()))
+    rows = session.execute(
+        select(EventSeat, available).outerjoin(Hold, Hold.id == EventSeat.current_hold_id)
+        .where(EventSeat.event_id == event_id)
         .order_by(EventSeat.label, EventSeat.id).limit(limit).offset(offset)
     ).all()
+    return [{**SeatResponse.model_validate(seat).model_dump(), "available": free} for seat, free in rows]
 
 
 @router.post("/{event_id}/seats", response_model=SeatResponse, status_code=201)

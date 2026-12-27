@@ -1,8 +1,8 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, UniqueConstraint, text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, String, UniqueConstraint, text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
 
@@ -37,6 +37,11 @@ class EventSeat(Base):
         CheckConstraint("label ~ '^[A-Z0-9][A-Z0-9_-]{0,19}$'", name="event_seats_label_format"),
         CheckConstraint("price_minor >= 0", name="event_seats_price_nonnegative"),
         CheckConstraint("currency = 'INR'", name="event_seats_currency_inr"),
+        UniqueConstraint("id", "event_id", name="event_seats_id_event_key"),
+        ForeignKeyConstraint(
+            ["current_hold_id", "id"], ["hold_seats.hold_id", "hold_seats.seat_id"],
+            name="event_seats_current_hold_fkey", use_alter=True, ondelete="RESTRICT",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -44,3 +49,37 @@ class EventSeat(Base):
     label: Mapped[str] = mapped_column(String(20), nullable=False)
     price_minor: Mapped[int] = mapped_column(nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="INR", server_default=text("'INR'"))
+    current_hold_id: Mapped[UUID | None] = mapped_column(nullable=True)
+
+
+class Hold(Base):
+    __tablename__ = "holds"
+    __table_args__ = (
+        UniqueConstraint("id", "event_id", name="holds_id_event_key"),
+        CheckConstraint("state IN ('ACTIVE', 'EXPIRED')", name="holds_state_valid"),
+        CheckConstraint("expires_at > created_at", name="holds_expiry_after_creation"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    customer_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    event_id: Mapped[UUID] = mapped_column(ForeignKey("events.id", ondelete="RESTRICT"), nullable=False)
+    state: Mapped[str] = mapped_column(String(10), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    seats: Mapped[list["HoldSeat"]] = relationship()
+
+
+class HoldSeat(Base):
+    __tablename__ = "hold_seats"
+    __table_args__ = (
+        ForeignKeyConstraint(["hold_id", "event_id"], ["holds.id", "holds.event_id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["seat_id", "event_id"], ["event_seats.id", "event_seats.event_id"], ondelete="RESTRICT"),
+        CheckConstraint("price_minor >= 0", name="hold_seats_price_nonnegative"),
+        CheckConstraint("currency = 'INR'", name="hold_seats_currency_inr"),
+    )
+
+    hold_id: Mapped[UUID] = mapped_column(primary_key=True)
+    seat_id: Mapped[UUID] = mapped_column(primary_key=True)
+    event_id: Mapped[UUID] = mapped_column(nullable=False)
+    price_minor: Mapped[int] = mapped_column(nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)

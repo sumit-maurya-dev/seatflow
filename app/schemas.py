@@ -62,5 +62,28 @@ class SeatResponse(SeatInput):
 
 
 class SeatAvailabilityResponse(SeatResponse):
-    # All configured seats are available until allocation records are introduced.
-    available: bool = True
+    available: bool
+
+
+class HoldInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class HoldSeatResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    seat_id: UUID
+    price_minor: int
+    currency: Literal["INR"]
+
+
+class HoldResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    customer_id: UUID
+    event_id: UUID
+    state: Literal["ACTIVE", "EXPIRED"]
+    created_at: AwareDatetime
+    expires_at: AwareDatetime
+    seats: list[HoldSeatResponse]

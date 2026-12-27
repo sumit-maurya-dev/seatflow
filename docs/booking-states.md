@@ -1,24 +1,28 @@
 # Booking state contract
 
-This is the design for the later booking milestones, not an implemented booking
-system. Day 7 implements only the public inventory/availability read. There are
-no hold, booking, payment, callback, or allocation records or endpoints yet.
+Day 8 implements single-seat holds, allocation history, and derived availability.
+Booking, payment, callbacks, multi-seat requests, and cleanup remain deferred.
+The transition tables describe both the current subset and later milestones.
 
 ## Current schema and availability
 
 `users` own `events`; `event_seats.event_id` references one event. A seat has a
 stable UUID, a normalized label unique within that event, and a fixed integer
 price in paise with currency INR. The event and user foreign keys restrict
-deletion. Migration `0004` is still the schema head; Day 7 needs no migration.
+deletion. Migration `0005` adds holds, hold_seats, and event_seats.current_hold_id.
+Composite foreign keys bind a hold and its historical seat to the same event;
+the current-hold reference must match a historical row for that exact seat.
 
 `GET /events/{event_id}/seats` is public. It returns seat IDs, event IDs, labels,
-prices, currency, and `available`. Today `available` is always true because no
-allocation mechanism exists. An existing event with no seats returns `[]`;
+prices, currency, and `available`. Availability is derived from the current hold
+and PostgreSQL statement time. An unallocated seat, an EXPIRED hold, or an ACTIVE
+hold whose expiry has passed is available. Live holds are unavailable. This read
+does not expire or clean up rows. An existing event with no seats returns `[]`;
 an unknown event returns 404. Results use lexical label order then seat ID
 (A1, A10, A2), limit 1-100 (default 20), and nonnegative offset. Responses use
 `Cache-Control: no-store`. Reading never acquires ownership or changes inventory.
 
-Even after holds exist, an availability response will be an advisory snapshot.
+An availability response is an advisory snapshot.
 Another customer may acquire the seat before a subsequent hold request. The hold
 transaction, rather than an earlier read or a client-supplied available flag,
 must decide whether allocation succeeds. Pagination is not a reservation or an
@@ -28,6 +32,9 @@ atomic snapshot across multiple HTTP requests.
 
 States below are contracts to implement and test in their roadmap milestones.
 Each transition is guarded by ownership, current state, and allocation checks.
+Only ACTIVE creation and expiry-on-reacquisition are implemented today. The
+database currently accepts hold states ACTIVE and EXPIRED; later states require
+reviewed migrations when confirmation/cancellation are introduced.
 
 | Record | From | To | Condition and effect |
 | --- | --- | --- | --- |
@@ -77,13 +84,14 @@ already be expired or cancelled while its payment attempt is still pending.
 
 ## Planned schema responsibilities
 
-These additions are deferred; names and migrations will be reviewed when used.
+Hold, HoldSeat, and the current allocation reference exist today; the other
+records remain deferred. Names and later migrations will be reviewed when used.
 
 | Planned record/field | Responsibility |
 | --- | --- |
-| Hold | Customer, event, state, authoritative expiry and creation time |
-| HoldSeat | Historical requested seats and their fixed price snapshots |
-| EventSeat current allocation reference | One authoritative current hold reference per seat, changed under a seat-row lock |
+| Hold (implemented) | Customer, event, state, database-clock expiry and creation time |
+| HoldSeat (implemented) | Historical requested seat and fixed price/currency snapshots; the API creates exactly one per hold |
+| EventSeat current allocation reference (implemented) | One authoritative current hold reference per seat, changed under a seat-row lock |
 | Booking / BookingSeat | One customer/event/hold, explicit state, immutable seat/price/currency snapshots |
 | PaymentAttempt | Booking, simulator attempt identity, outcome, separate refund status; delayed result can outlive hold |
 | IdempotencyRecord | Unique customer/operation/key, request fingerprint and recorded checkout outcome |
@@ -117,5 +125,25 @@ Use short PostgreSQL transactions and a consistent seat-lock order. Never hold
 transactions/locks open while waiting for the payment simulator. PostgreSQL is
 authoritative; a cache is not an allocation guarantee. Worker delivery will be
 at least once with deduplication, not a claim of universal exactly-once delivery.
-None of the future concurrency, expiry, payment, or recovery guarantees has
-been demonstrated by the current availability endpoint.
+The Day 8 PostgreSQL tests observe the second transaction blocked on the first
+seat lock using pg_blocking_pids. Committing the first transaction makes the
+second conflict; rolling back lets the second win without orphaned history.
+Multi-seat atomicity, cleanup/checkout expiry races, payment, and recovery
+guarantees remain unimplemented and unverified.
+
+## Current single-seat transaction
+
+The API locks the requested seat row with SELECT FOR UPDATE, checks its current
+hold using fresh values, and samples PostgreSQL clock_timestamp after acquiring
+the lock. A live hold returns 409 even for a repeat by the same customer. For an
+expired allocation it marks the old hold EXPIRED while still holding the seat
+lock. It then writes a new ACTIVE hold, its historical seat/price snapshot, and
+the seat's current-hold reference in one transaction. Its fixed five-minute
+deadline is calculated from the sampled database time, not the client clock.
+All changes commit together or roll back. No external service calls run under this lock.
+
+GET /holds/{id} returns only the authenticated customer's hold, otherwise 404.
+It reports stored lifecycle state plus expiry; an elapsed hold may remain stored
+as ACTIVE until reacquired (or until later cleanup is implemented). Such a hold
+is already ineffective by time and does not block reacquisition. Historical
+rows retain their customer and prices after the current allocation changes.

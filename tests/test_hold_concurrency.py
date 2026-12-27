@@ -1,0 +1,101 @@
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from queue import Queue
+from uuid import uuid4
+
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.orm import Session
+
+from app.config import database_url
+from app.holds import allocate_single_seat
+from app.models import Event, EventSeat, Hold, HoldSeat, User
+from app.security import dummy_hash
+
+
+@pytest.fixture(scope="module")
+def competing_engine():
+    if os.getenv("RUN_DB_TESTS") != "1":
+        pytest.skip("Requires real PostgreSQL with database creation permission")
+    name = "seatflow_concurrency_" + uuid4().hex
+    url = database_url().set(database=name)
+    admin = create_engine(database_url().set(database="postgres"), isolation_level="AUTOCOMMIT")
+    engine = create_engine(url)
+    try:
+        with admin.connect() as connection:
+            connection.execute(text(f'CREATE DATABASE "{name}"'))
+        subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True,
+                       env={**os.environ, "DATABASE_URL": url.render_as_string(hide_password=False)})
+        assert engine.dialect.name == "postgresql"
+        yield engine
+    finally:
+        engine.dispose()
+        with admin.connect() as connection:
+            connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        admin.dispose()
+
+
+@pytest.mark.parametrize("first_commits", [True, False])
+def test_competing_transactions_wait_then_preserve_single_owner(competing_engine, first_commits):
+    engine = competing_engine
+    with Session(engine) as seed:
+        users = [User(username=uuid4().hex, password_hash=dummy_hash) for _ in range(2)]
+        seed.add_all(users)
+        seed.flush()
+        event = Event(organizer_id=users[0].id, title="Race", venue="Hall", starts_at=datetime.now(timezone.utc))
+        seed.add(event)
+        seed.flush()
+        seat = EventSeat(event_id=event.id, label="A1", price_minor=100)
+        seed.add(seat)
+        seed.flush()
+        customer_ids, event_id, seat_id = [user.id for user in users], event.id, seat.id
+        seed.commit()
+    pids = Queue()
+
+    def second_customer():
+        with Session(engine) as session:
+            session.execute(text("SET LOCAL lock_timeout = '10s'"))
+            pids.put(session.scalar(select(func.pg_backend_pid())))
+            try:
+                hold = allocate_single_seat(session, customer_ids[1], event_id, seat_id)
+                hold_id = hold.id
+                session.commit()
+                return 201, hold_id
+            except HTTPException as error:
+                session.rollback()
+                return error.status_code, None
+
+    with Session(engine) as first, ThreadPoolExecutor(max_workers=1) as executor:
+        blocker = first.scalar(select(func.pg_backend_pid()))
+        original = allocate_single_seat(first, customer_ids[0], event_id, seat_id)
+        original_id = original.id
+        future = executor.submit(second_customer)
+        try:
+            waiter = pids.get(timeout=5)
+            assert waiter != blocker
+            deadline = time.monotonic() + 5
+            with engine.connect() as monitor:
+                while time.monotonic() < deadline:
+                    if monitor.scalar(text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))"), {"blocker": blocker, "waiter": waiter}):
+                        break
+                    time.sleep(0.01)
+                else:
+                    pytest.fail("Second PostgreSQL transaction never waited on the first seat lock")
+            assert not future.done()
+            first.commit() if first_commits else first.rollback()
+        finally:
+            first.rollback()
+        status, second_id = future.result(timeout=10)
+    with Session(engine) as check:
+        assert status == (409 if first_commits else 201)
+        allocated = check.get(EventSeat, seat_id)
+        winner = check.get(Hold, allocated.current_hold_id)
+        assert winner.id == (original_id if first_commits else second_id)
+        assert winner.customer_id == customer_ids[0 if first_commits else 1]
+        assert check.scalar(select(func.count()).select_from(Hold).where(Hold.event_id == event_id)) == 1
+        assert check.scalar(select(func.count()).select_from(HoldSeat).where(HoldSeat.seat_id == seat_id)) == 1
