@@ -66,7 +66,7 @@ class Hold(Base):
     state: Mapped[str] = mapped_column(String(10), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    seats: Mapped[list["HoldSeat"]] = relationship()
+    seats: Mapped[list["HoldSeat"]] = relationship(order_by="HoldSeat.seat_id")
 
 
 class HoldSeat(Base):

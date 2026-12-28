@@ -13,7 +13,7 @@ from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import Session
 
 from app.config import database_url
-from app.holds import allocate_single_seat
+from app.holds import allocate_seats
 from app.models import Event, EventSeat, Hold, HoldSeat, User
 from app.security import dummy_hash
 
@@ -62,7 +62,7 @@ def test_competing_transactions_wait_then_preserve_single_owner(competing_engine
             session.execute(text("SET LOCAL lock_timeout = '10s'"))
             pids.put(session.scalar(select(func.pg_backend_pid())))
             try:
-                hold = allocate_single_seat(session, customer_ids[1], event_id, seat_id)
+                hold = allocate_seats(session, customer_ids[1], event_id, [seat_id])
                 hold_id = hold.id
                 session.commit()
                 return 201, hold_id
@@ -72,7 +72,7 @@ def test_competing_transactions_wait_then_preserve_single_owner(competing_engine
 
     with Session(engine) as first, ThreadPoolExecutor(max_workers=1) as executor:
         blocker = first.scalar(select(func.pg_backend_pid()))
-        original = allocate_single_seat(first, customer_ids[0], event_id, seat_id)
+        original = allocate_seats(first, customer_ids[0], event_id, [seat_id])
         original_id = original.id
         future = executor.submit(second_customer)
         try:
@@ -99,3 +99,94 @@ def test_competing_transactions_wait_then_preserve_single_owner(competing_engine
         assert winner.customer_id == customer_ids[0 if first_commits else 1]
         assert check.scalar(select(func.count()).select_from(Hold).where(Hold.event_id == event_id)) == 1
         assert check.scalar(select(func.count()).select_from(HoldSeat).where(HoldSeat.seat_id == seat_id)) == 1
+
+
+@pytest.fixture
+def race_inventory(competing_engine):
+    with Session(competing_engine) as session:
+        users = [User(username=uuid4().hex, password_hash=dummy_hash) for _ in range(2)]
+        session.add_all(users)
+        session.flush()
+        event = Event(organizer_id=users[0].id, title="Overlapping requests", venue="Hall", starts_at=datetime.now(timezone.utc))
+        session.add(event)
+        session.flush()
+        seats = [EventSeat(event_id=event.id, label=f"B{i}", price_minor=100) for i in range(3)]
+        session.add_all(seats)
+        session.flush()
+        result = [user.id for user in users], event.id, sorted(seat.id for seat in seats)
+        session.commit()
+        return result
+
+
+def wait_for_blocker(engine, blocker, waiter):
+    deadline = time.monotonic() + 5
+    with engine.connect() as monitor:
+        while time.monotonic() < deadline:
+            if monitor.scalar(text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))"), {"blocker": blocker, "waiter": waiter}):
+                return
+            time.sleep(0.01)
+    pytest.fail("Expected PostgreSQL row-lock contention was not observed")
+
+
+def competing_hold(engine, customer_id, event_id, seat_ids, pids):
+    with Session(engine) as session:
+        session.execute(text("SET LOCAL lock_timeout = '10s'"))
+        pids.put(session.scalar(select(func.pg_backend_pid())))
+        try:
+            hold = allocate_seats(session, customer_id, event_id, seat_ids)
+            result = 201, hold.id
+            session.commit()
+            return result
+        except HTTPException as error:
+            session.rollback()
+            return error.status_code, None
+
+
+@pytest.mark.parametrize("first_commits", [True, False])
+def test_overlapping_multi_seat_requests_are_atomic(competing_engine, race_inventory, first_commits):
+    engine = competing_engine
+    customers, event_id, seats = race_inventory
+    pids = Queue()
+    with Session(engine) as first, ThreadPoolExecutor(max_workers=1) as executor:
+        blocker = first.scalar(select(func.pg_backend_pid()))
+        hold = allocate_seats(first, customers[0], event_id, seats[:2][::-1])
+        first_id = hold.id
+        future = executor.submit(competing_hold, engine, customers[1], event_id, seats[1:][::-1], pids)
+        try:
+            wait_for_blocker(engine, blocker, pids.get(timeout=5))
+            assert not future.done()
+            first.commit() if first_commits else first.rollback()
+        finally:
+            first.rollback()
+        status, second_id = future.result(timeout=10)
+    with Session(engine) as check:
+        assert status == (409 if first_commits else 201)
+        pointers = [check.get(EventSeat, seat_id).current_hold_id for seat_id in seats]
+        assert pointers == ([first_id, first_id, None] if first_commits else [None, second_id, second_id])
+        assert check.scalar(select(func.count()).select_from(Hold).where(Hold.event_id == event_id)) == 1
+        assert check.scalar(select(func.count()).select_from(HoldSeat).where(HoldSeat.event_id == event_id)) == 2
+
+
+def test_reversed_input_still_locks_lowest_uuid_first(competing_engine, race_inventory):
+    engine = competing_engine
+    customers, event_id, seats = race_inventory
+    first_pids, second_pids = Queue(), Queue()
+    with Session(engine) as gate, ThreadPoolExecutor(max_workers=2) as executor:
+        gate_pid = gate.scalar(select(func.pg_backend_pid()))
+        gate.scalar(select(EventSeat).where(EventSeat.id == seats[1]).with_for_update())
+        first = executor.submit(competing_hold, engine, customers[0], event_id, [seats[1], seats[0]], first_pids)
+        try:
+            first_pid = first_pids.get(timeout=5)
+            wait_for_blocker(engine, gate_pid, first_pid)
+            second = executor.submit(competing_hold, engine, customers[1], event_id, seats[:2], second_pids)
+            # While blocked on the higher UUID, the reversed request already owns the lower row lock.
+            wait_for_blocker(engine, first_pid, second_pids.get(timeout=5))
+            gate.commit()
+        finally:
+            gate.rollback()
+        first_status, first_id = first.result(timeout=10)
+        second_status, _ = second.result(timeout=10)
+    assert (first_status, second_status) == (201, 409)
+    with Session(engine) as check:
+        assert [check.get(EventSeat, seat_id).current_hold_id for seat_id in seats] == [first_id, first_id, None]
+        assert check.scalar(select(func.count()).select_from(Hold).where(Hold.event_id == event_id)) == 1

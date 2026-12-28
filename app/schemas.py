@@ -69,6 +69,17 @@ class HoldInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class MultiSeatHoldInput(HoldInput):
+    seat_ids: list[UUID] = Field(min_length=1, max_length=20)
+
+    @field_validator("seat_ids")
+    @classmethod
+    def unique_seats(cls, value):
+        if len(set(value)) != len(value):
+            raise ValueError("seat_ids must be unique")
+        return value
+
+
 class HoldSeatResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

@@ -1,7 +1,7 @@
 # Booking state contract
 
-Day 8 implements single-seat holds, allocation history, and derived availability.
-Booking, payment, callbacks, multi-seat requests, and cleanup remain deferred.
+Day 9 supports atomic single/multi-seat holds, allocation history, and derived availability.
+Booking, payment, callbacks, and cleanup remain deferred.
 The transition tables describe both the current subset and later milestones.
 
 ## Current schema and availability
@@ -90,7 +90,7 @@ records remain deferred. Names and later migrations will be reviewed when used.
 | Planned record/field | Responsibility |
 | --- | --- |
 | Hold (implemented) | Customer, event, state, database-clock expiry and creation time |
-| HoldSeat (implemented) | Historical requested seat and fixed price/currency snapshots; the API creates exactly one per hold |
+| HoldSeat (implemented) | Historical requested seats and fixed price/currency snapshots; one row per requested seat |
 | EventSeat current allocation reference (implemented) | One authoritative current hold reference per seat, changed under a seat-row lock |
 | Booking / BookingSeat | One customer/event/hold, explicit state, immutable seat/price/currency snapshots |
 | PaymentAttempt | Booking, simulator attempt identity, outcome, separate refund status; delayed result can outlive hold |
@@ -128,17 +128,22 @@ at least once with deduplication, not a claim of universal exactly-once delivery
 The Day 8 PostgreSQL tests observe the second transaction blocked on the first
 seat lock using pg_blocking_pids. Committing the first transaction makes the
 second conflict; rolling back lets the second win without orphaned history.
-Multi-seat atomicity, cleanup/checkout expiry races, payment, and recovery
-guarantees remain unimplemented and unverified.
+Day 9 tests add overlapping multi-seat requests and verify no partial allocations
+after conflicts or rollback. A lock-chain test blocks the higher UUID and shows
+that reversed input has already locked the lower UUID. Cleanup/checkout expiry
+races, payment, and recovery guarantees remain unimplemented and unverified.
 
-## Current single-seat transaction
+## Current allocation transaction
 
-The API locks the requested seat row with SELECT FOR UPDATE, checks its current
-hold using fresh values, and samples PostgreSQL clock_timestamp after acquiring
-the lock. A live hold returns 409 even for a repeat by the same customer. For an
-expired allocation it marks the old hold EXPIRED while still holding the seat
-lock. It then writes a new ACTIVE hold, its historical seat/price snapshot, and
-the seat's current-hold reference in one transaction. Its fixed five-minute
+The API locks all requested seat rows with SELECT FOR UPDATE in ascending UUID
+order, then locks their prior hold rows in ascending hold UUID order. Shared
+expired holds need this second order even for disjoint requested seat sets.
+All allocation-changing paths must follow seat-lock then hold-lock order. It
+checks the entire set using fresh values and samples PostgreSQL clock_timestamp
+after the locks. A live hold returns 409 even for a repeat by the same customer.
+Only after every seat passes validation does it mark old expired holds EXPIRED.
+It writes one new ACTIVE hold, all historical seat/price snapshots, and every
+current-hold reference in one transaction. Its fixed five-minute
 deadline is calculated from the sampled database time, not the client clock.
 All changes commit together or roll back. No external service calls run under this lock.
 
@@ -147,3 +152,9 @@ It reports stored lifecycle state plus expiry; an elapsed hold may remain stored
 as ACTIVE until reacquired (or until later cleanup is implemented). Such a hold
 is already ineffective by time and does not block reacquisition. Historical
 rows retain their customer and prices after the current allocation changes.
+
+POST /events/{event_id}/holds accepts 1–20 unique seat IDs from one event.
+The single-seat endpoint calls the same allocator with a one-item list. Missing
+or foreign-event seats fail the entire request. Hold history, allocation pointers,
+and expiry-state changes roll back together on any conflict or database failure.
+The HoldSeat schema already supports multiple rows; schema head stays 0005.

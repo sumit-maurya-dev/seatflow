@@ -206,10 +206,31 @@ price snapshots, and the current allocation pointer commit or roll back together
 At or after expiry, another request may mark the old hold EXPIRED and replace its
 allocation under the same lock. Reads do not clean up state, so an elapsed hold
 can still report stored state ACTIVE while its deadline makes it ineffective.
-No background cleanup, multi-seat holds, cancellation, checkout, or payments
+No background cleanup, cancellation, checkout, or payments
 exist yet. Availability remains advisory and cannot guarantee a later hold.
 
 The PostgreSQL concurrency tests create a disposable database, requiring the
 test database user to have CREATEDB permission (the local Compose user does).
 They use independent committed connections and observe actual lock blocking;
 ordinary rollback/savepoint fixtures alone would not test competing transactions.
+
+## Atomic multi-seat holds
+
+`POST /events/{event_id}/holds` accepts `{"seat_ids":["<seat UUID>","<another seat UUID>"]}`
+with a Bearer token. Request 1–20 distinct seats from that event. Duplicate IDs,
+empty/oversized lists, invalid UUIDs, and extra identity/expiry fields return 422.
+Missing authentication returns 401. If any seat is absent or belongs to another
+event, the whole request returns 404; if any seat has a live hold, it returns 409.
+
+Success returns 201 with one customer-owned hold, one database-clock five-minute
+deadline, and fixed-price snapshots for every requested seat. The `seats` array
+is ordered by seat UUID. The single-seat endpoint uses the same transaction code.
+All seat references, history rows, and expired-hold state changes commit together
+or all roll back, including when a database write fails. No partial allocation is
+retained on failure, and a repeated request cannot extend an existing live hold.
+
+Locks use ascending seat UUID order regardless of request order, followed by
+ascending prior hold UUID order. All seats are checked before any write. The
+PostgreSQL tests observe real overlapping lock waits, verify both commit/rollback
+outcomes, and demonstrate that reversed input still acquires the lower UUID first.
+Multi-seat requests use the existing `0005` schema; no migration was required.

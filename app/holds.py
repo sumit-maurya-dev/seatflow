@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_session
 from app.models import EventSeat, Hold, HoldSeat, User
-from app.schemas import HoldInput, HoldResponse
+from app.schemas import HoldInput, HoldResponse, MultiSeatHoldInput
 from app.security import get_current_user
 
 router = APIRouter(tags=["holds"])
@@ -16,43 +16,62 @@ DatabaseSession = Annotated[Session, Depends(get_session)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
 
-def allocate_single_seat(session: Session, customer_id: UUID, event_id: UUID, seat_id: UUID) -> Hold:
-    """Caller commits or rolls back; keep the seat lock through that transaction."""
-    seat = session.scalar(
-        select(EventSeat).where(EventSeat.id == seat_id, EventSeat.event_id == event_id)
-        .with_for_update().execution_options(populate_existing=True)
-    )
-    if seat is None:
+def allocate_seats(session: Session, customer_id: UUID, event_id: UUID, seat_ids: list[UUID]) -> Hold:
+    """Caller commits or rolls back; retain ordered row locks until then."""
+    if not 1 <= len(seat_ids) <= 20 or len(set(seat_ids)) != len(seat_ids):
+        raise HTTPException(status_code=422, detail="Request 1–20 unique seat IDs")
+    seats = session.scalars(
+        select(EventSeat).where(EventSeat.id.in_(seat_ids), EventSeat.event_id == event_id)
+        .order_by(EventSeat.id).with_for_update().execution_options(populate_existing=True)
+    ).all()
+    if len(seats) != len(seat_ids):
         raise HTTPException(status_code=404, detail="Seat not found for this event")
+    previous_ids = {seat.current_hold_id for seat in seats if seat.current_hold_id is not None}
+    previous = []
+    if previous_ids:
+        previous = session.scalars(
+            select(Hold).where(Hold.id.in_(previous_ids)).order_by(Hold.id)
+            .with_for_update().execution_options(populate_existing=True)
+        ).all()
+    # Lock shared expired hold rows consistently too, including disjoint seat sets.
     now = session.scalar(select(func.clock_timestamp()))
-    if seat.current_hold_id is not None:
-        previous = session.get(Hold, seat.current_hold_id, populate_existing=True)
-        if previous.state == "ACTIVE" and previous.expires_at <= now:
-            previous.state = "EXPIRED"
-        elif previous.state != "EXPIRED":
-            raise HTTPException(status_code=409, detail="Seat is already held")
+    for old in previous:
+        if old.state != "EXPIRED" and not (old.state == "ACTIVE" and old.expires_at <= now):
+            raise HTTPException(status_code=409, detail="One or more seats are already held")
+    for old in previous:
+        old.state = "EXPIRED"
     hold = Hold(customer_id=customer_id, event_id=event_id, state="ACTIVE",
                 created_at=now, expires_at=now + timedelta(minutes=5))
     session.add(hold)
     session.flush()
-    session.add(HoldSeat(hold_id=hold.id, seat_id=seat.id, event_id=event_id,
-                         price_minor=seat.price_minor, currency=seat.currency))
+    session.add_all([HoldSeat(hold_id=hold.id, seat_id=seat.id, event_id=event_id,
+                             price_minor=seat.price_minor, currency=seat.currency) for seat in seats])
     session.flush()
-    seat.current_hold_id = hold.id
+    for seat in seats:
+        seat.current_hold_id = hold.id
     session.flush()
     return hold
 
 
-@router.post("/events/{event_id}/seats/{seat_id}/holds", response_model=HoldResponse, status_code=201)
-def create_hold(event_id: UUID, seat_id: UUID, data: HoldInput, session: DatabaseSession, user: CurrentUser):
+def commit_hold(session: Session, customer_id: UUID, event_id: UUID, seat_ids: list[UUID]) -> Hold:
     try:
-        hold = allocate_single_seat(session, user.id, event_id, seat_id)
+        hold = allocate_seats(session, customer_id, event_id, seat_ids)
         session.commit()
     except Exception:
         session.rollback()
         raise
     session.refresh(hold)
     return hold
+
+
+@router.post("/events/{event_id}/seats/{seat_id}/holds", response_model=HoldResponse, status_code=201)
+def create_hold(event_id: UUID, seat_id: UUID, data: HoldInput, session: DatabaseSession, user: CurrentUser):
+    return commit_hold(session, user.id, event_id, [seat_id])
+
+
+@router.post("/events/{event_id}/holds", response_model=HoldResponse, status_code=201)
+def create_multi_seat_hold(event_id: UUID, data: MultiSeatHoldInput, session: DatabaseSession, user: CurrentUser):
+    return commit_hold(session, user.id, event_id, data.seat_ids)
 
 
 @router.get("/holds/{hold_id}", response_model=HoldResponse)
