@@ -1,7 +1,8 @@
 # Booking state contract
 
 Day 9 supports atomic single/multi-seat holds, allocation history, and derived availability.
-Booking, payment, callbacks, and cleanup remain deferred.
+Day 10 adds checkout eligibility validation and explicit bounded cleanup.
+Booking, payment, callbacks, and scheduled cleanup remain deferred.
 The transition tables describe both the current subset and later milestones.
 
 ## Current schema and availability
@@ -32,7 +33,7 @@ atomic snapshot across multiple HTTP requests.
 
 States below are contracts to implement and test in their roadmap milestones.
 Each transition is guarded by ownership, current state, and allocation checks.
-Only ACTIVE creation and expiry-on-reacquisition are implemented today. The
+ACTIVE creation, expiry-on-reacquisition, and explicit expiry cleanup are implemented today. The
 database currently accepts hold states ACTIVE and EXPIRED; later states require
 reviewed migrations when confirmation/cancellation are introduced.
 
@@ -131,7 +132,10 @@ second conflict; rolling back lets the second win without orphaned history.
 Day 9 tests add overlapping multi-seat requests and verify no partial allocations
 after conflicts or rollback. A lock-chain test blocks the higher UUID and shows
 that reversed input has already locked the lower UUID. Cleanup/checkout expiry
-races, payment, and recovery guarantees remain unimplemented and unverified.
+races involving actual booking/payment transitions and recovery remain deferred.
+Day 10 tests cover the expiry guard and explicit cleanup under competing locks;
+the guard must be reused inside the future checkout transaction, not treated as
+a reservation extension or authorization token.
 
 ## Current allocation transaction
 
@@ -149,9 +153,16 @@ All changes commit together or roll back. No external service calls run under th
 
 GET /holds/{id} returns only the authenticated customer's hold, otherwise 404.
 It reports stored lifecycle state plus expiry; an elapsed hold may remain stored
-as ACTIVE until reacquired (or until later cleanup is implemented). Such a hold
+as ACTIVE until reacquired or explicitly cleaned. Such a hold
 is already ineffective by time and does not block reacquisition. Historical
 rows retain their customer and prices after the current allocation changes.
+
+Explicit cleanup (`python -m app.cleanup --limit 100`) selects a bounded candidate
+batch, locks all historical seat rows globally by UUID, then candidate holds by
+UUID, and resamples database time. It clears only pointers still belonging to
+expired candidates. Candidate selection can be stale; lock-time rechecks and
+pointer comparisons preserve intervening allocations. Batch changes commit
+together; failure rolls them back. No scheduler is configured.
 
 POST /events/{event_id}/holds accepts 1–20 unique seat IDs from one event.
 The single-seat endpoint calls the same allocator with a one-item list. Missing

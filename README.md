@@ -206,7 +206,7 @@ price snapshots, and the current allocation pointer commit or roll back together
 At or after expiry, another request may mark the old hold EXPIRED and replace its
 allocation under the same lock. Reads do not clean up state, so an elapsed hold
 can still report stored state ACTIVE while its deadline makes it ineffective.
-No background cleanup, cancellation, checkout, or payments
+No background scheduler, cancellation, booking checkout, or payments
 exist yet. Availability remains advisory and cannot guarantee a later hold.
 
 The PostgreSQL concurrency tests create a disposable database, requiring the
@@ -234,3 +234,32 @@ ascending prior hold UUID order. All seats are checked before any write. The
 PostgreSQL tests observe real overlapping lock waits, verify both commit/rollback
 outcomes, and demonstrate that reversed input still acquires the lower UUID first.
 Multi-seat requests use the existing `0005` schema; no migration was required.
+
+## Expiry and explicit cleanup
+
+`POST /holds/{hold_id}/checkout-eligibility` with JSON `{}` and the owner's
+Bearer token checks ACTIVE state, expiry, and ownership of every historical
+seat under ordered seat/hold locks. It returns the hold on success, 409 when
+expired or allocation is lost, and 404 for missing/other customers' holds.
+Expiry is inclusive: at `expires_at` eligibility fails even without cleanup.
+This read/check releases its locks before replying. It creates no booking,
+payment, or permission to skip rechecking during the future checkout transaction.
+
+Run cleanup explicitly from the project directory:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.cleanup --limit 100
+```
+
+One invocation processes at most 100 candidate holds in one transaction. Repeat
+to drain more work. It samples PostgreSQL time after acquiring sorted seat then
+hold locks, marks elapsed ACTIVE holds EXPIRED, and clears only seat references
+still pointing to those expired holds. Historical rows are retained. Previously
+expired holds with remaining references are also cleaned; newer allocations are
+preserved. Repeated runs are safe. There is no public cleanup endpoint or scheduler;
+the command uses local database credentials. No schema change is required.
+
+Tests control the internal database-clock sampling function (never an API input)
+for just-before/equal/after expiry. PostgreSQL race tests observe real lock waits
+between cleanup and eligibility checks, and cleanup versus reallocation. Booking
+and payment state changes remain for their later milestones.

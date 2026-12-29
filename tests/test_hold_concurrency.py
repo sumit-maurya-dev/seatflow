@@ -101,6 +101,93 @@ def test_competing_transactions_wait_then_preserve_single_owner(competing_engine
         assert check.scalar(select(func.count()).select_from(HoldSeat).where(HoldSeat.seat_id == seat_id)) == 1
 
 
+@pytest.mark.parametrize("cleanup_first", [True, False])
+def test_cleanup_and_checkout_guard_compete(competing_engine, race_inventory, monkeypatch, cleanup_first):
+    from datetime import timedelta
+    from app import cleanup, holds
+
+    engine = competing_engine
+    customers, event_id, seats = race_inventory
+    with Session(engine) as seed:
+        hold = allocate_seats(seed, customers[0], event_id, seats[:1])
+        hold_id, deadline = hold.id, hold.expires_at
+        seed.commit()
+    monkeypatch.setattr(cleanup, "database_now", lambda session: deadline)
+    monkeypatch.setattr(holds, "database_now", lambda session: deadline - timedelta(microseconds=1))
+    pids = Queue()
+
+    def operation(session, clean):
+        if clean:
+            return cleanup.expire_holds(session)
+        try:
+            holds.require_checkout_eligible(session, customers[0], hold_id)
+            return 200
+        except HTTPException as error:
+            return error.status_code
+
+    def contender():
+        with Session(engine) as session:
+            session.execute(text("SET LOCAL lock_timeout = '10s'"))
+            pids.put(session.scalar(select(func.pg_backend_pid())))
+            result = operation(session, not cleanup_first)
+            session.commit()
+            return result
+
+    with Session(engine) as first, ThreadPoolExecutor(max_workers=1) as executor:
+        blocker = first.scalar(select(func.pg_backend_pid()))
+        first_result = operation(first, cleanup_first)
+        future = executor.submit(contender)
+        try:
+            wait_for_blocker(engine, blocker, pids.get(timeout=5))
+            first.commit()
+        finally:
+            first.rollback()
+        second_result = future.result(timeout=10)
+    if cleanup_first:
+        assert first_result >= 1 and second_result == 409
+    else:
+        assert first_result == 200 and second_result >= 1
+    with Session(engine) as check:
+        assert check.get(Hold, hold_id).state == "EXPIRED"
+        assert check.get(EventSeat, seats[0]).current_hold_id is None
+
+
+def test_cleanup_waits_for_reallocation_and_preserves_new_owner(competing_engine, race_inventory):
+    from app.cleanup import expire_holds
+
+    engine = competing_engine
+    customers, event_id, seats = race_inventory
+    with Session(engine) as seed:
+        old = allocate_seats(seed, customers[0], event_id, seats[:1])
+        old.created_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        old.expires_at = datetime(2020, 1, 2, tzinfo=timezone.utc)
+        seed.commit()
+    pids = Queue()
+
+    def cleaner():
+        with Session(engine) as session:
+            session.execute(text("SET LOCAL lock_timeout = '10s'"))
+            pids.put(session.scalar(select(func.pg_backend_pid())))
+            count = expire_holds(session)
+            session.commit()
+            return count
+
+    with Session(engine) as first, ThreadPoolExecutor(max_workers=1) as executor:
+        blocker = first.scalar(select(func.pg_backend_pid()))
+        replacement = allocate_seats(first, customers[1], event_id, seats[:1])
+        new_id = replacement.id
+        future = executor.submit(cleaner)
+        try:
+            wait_for_blocker(engine, blocker, pids.get(timeout=5))
+            first.commit()
+        finally:
+            first.rollback()
+        future.result(timeout=10)
+    with Session(engine) as check:
+        assert check.get(EventSeat, seats[0]).current_hold_id == new_id
+        assert check.get(Hold, new_id).state == "ACTIVE"
+
+
 @pytest.fixture
 def race_inventory(competing_engine):
     with Session(competing_engine) as session:

@@ -16,6 +16,10 @@ DatabaseSession = Annotated[Session, Depends(get_session)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
 
+def database_now(session: Session):
+    return session.scalar(select(func.clock_timestamp()))
+
+
 def allocate_seats(session: Session, customer_id: UUID, event_id: UUID, seat_ids: list[UUID]) -> Hold:
     """Caller commits or rolls back; retain ordered row locks until then."""
     if not 1 <= len(seat_ids) <= 20 or len(set(seat_ids)) != len(seat_ids):
@@ -34,7 +38,7 @@ def allocate_seats(session: Session, customer_id: UUID, event_id: UUID, seat_ids
             .with_for_update().execution_options(populate_existing=True)
         ).all()
     # Lock shared expired hold rows consistently too, including disjoint seat sets.
-    now = session.scalar(select(func.clock_timestamp()))
+    now = database_now(session)
     for old in previous:
         if old.state != "EXPIRED" and not (old.state == "ACTIVE" and old.expires_at <= now):
             raise HTTPException(status_code=409, detail="One or more seats are already held")
@@ -80,3 +84,27 @@ def hold_detail(hold_id: UUID, session: DatabaseSession, user: CurrentUser):
     if hold is None:
         raise HTTPException(status_code=404, detail="Hold not found")
     return hold
+
+
+def require_checkout_eligible(session: Session, customer_id: UUID, hold_id: UUID) -> Hold:
+    hold = session.scalar(select(Hold).where(Hold.id == hold_id, Hold.customer_id == customer_id))
+    if hold is None:
+        raise HTTPException(status_code=404, detail="Hold not found")
+    history = session.scalars(select(HoldSeat.seat_id).where(HoldSeat.hold_id == hold_id)).all()
+    seats = session.scalars(select(EventSeat).where(EventSeat.id.in_(history)).order_by(EventSeat.id)
+                            .with_for_update().execution_options(populate_existing=True)).all()
+    hold = session.scalar(select(Hold).where(Hold.id == hold_id).with_for_update()
+                          .execution_options(populate_existing=True))
+    now = database_now(session)
+    if (hold.state != "ACTIVE" or hold.expires_at <= now or not seats
+            or len(seats) != len(history) or any(seat.current_hold_id != hold_id for seat in seats)):
+        raise HTTPException(status_code=409, detail="Hold is expired or no longer owns every seat")
+    return hold
+
+
+@router.post("/holds/{hold_id}/checkout-eligibility", response_model=HoldResponse)
+def checkout_eligibility(hold_id: UUID, data: HoldInput, session: DatabaseSession, user: CurrentUser):
+    try:
+        return HoldResponse.model_validate(require_checkout_eligible(session, user.id, hold_id))
+    finally:
+        session.rollback()
