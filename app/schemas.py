@@ -98,3 +98,28 @@ class HoldResponse(BaseModel):
     created_at: AwareDatetime
     expires_at: AwareDatetime
     seats: list[HoldSeatResponse]
+
+
+PaymentScenario = Literal["success", "failure", "delay"]
+
+
+class CheckoutInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scenario: PaymentScenario
+
+
+class SimulatedPayment(BaseModel):
+    attempt_id: UUID
+    amount_minor: int
+    currency: Literal["INR"]
+    outcome: Literal["SUCCEEDED", "FAILED", "DELAYED"]
+
+
+class CheckoutResponse(BaseModel):
+    booking_id: UUID
+    hold_id: UUID
+    expires_at: AwareDatetime
+    booking_state: Literal["PENDING"]
+    payment_state: Literal["PENDING"]
+    simulation: SimulatedPayment

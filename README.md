@@ -1,9 +1,9 @@
 # SeatFlow
 
-An event-ticket booking backend built with Python and FastAPI. Currently it
-provides accounts, organizer-owned events, fixed-price seats, a health endpoint,
-local PostgreSQL, and Alembic migrations. Booking is not implemented yet. All current
-functionality runs locally without paid services.
+An event-ticket booking backend built with Python, FastAPI, and PostgreSQL.
+Customers can hold fixed-price seats at organizer-owned events and start a
+pending checkout. Payments are simulated locally. Confirmation is still planned.
+All current functionality runs locally without paid services.
 
 ## Setup
 
@@ -183,7 +183,7 @@ lexically by label then seat ID (for example A1, A10, A2). Responses use
 Reading availability does not reserve a seat or promise a later allocation.
 See [the booking state contract](docs/booking-states.md) for the current schema,
 planned hold/booking/payment transitions, expiry and late-payment policy, and
-the tests required before those guarantees can be claimed. Schema head is `0005`.
+the tests required before those guarantees can be claimed. Schema head is `0006`.
 
 ## Single-seat holds
 
@@ -206,8 +206,7 @@ price snapshots, and the current allocation pointer commit or roll back together
 At or after expiry, another request may mark the old hold EXPIRED and replace its
 allocation under the same lock. Reads do not clean up state, so an elapsed hold
 can still report stored state ACTIVE while its deadline makes it ineffective.
-No background scheduler, cancellation, booking checkout, or payments
-exist yet. Availability remains advisory and cannot guarantee a later hold.
+Availability remains advisory and cannot guarantee a later hold.
 
 The PostgreSQL concurrency tests create a disposable database, requiring the
 test database user to have CREATEDB permission (the local Compose user does).
@@ -242,8 +241,8 @@ Bearer token checks ACTIVE state, expiry, and ownership of every historical
 seat under ordered seat/hold locks. It returns the hold on success, 409 when
 expired or allocation is lost, and 404 for missing/other customers' holds.
 Expiry is inclusive: at `expires_at` eligibility fails even without cleanup.
-This read/check releases its locks before replying. It creates no booking,
-payment, or permission to skip rechecking during the future checkout transaction.
+This check releases its locks before replying. Checkout repeats the check in
+its own transaction, even if the earlier request succeeded.
 
 Run cleanup explicitly from the project directory:
 
@@ -261,5 +260,36 @@ the command uses local database credentials. No schema change is required.
 
 Tests control the internal database-clock sampling function (never an API input)
 for just-before/equal/after expiry. PostgreSQL race tests observe real lock waits
-between cleanup and eligibility checks, and cleanup versus reallocation. Booking
-and payment state changes remain for their later milestones.
+between cleanup and eligibility checks, and cleanup versus reallocation.
+
+## Pending checkout and simulated payments
+
+Apply migration `0006` with `alembic upgrade head`. As the customer who owns
+the hold, send `POST /holds/{hold_id}/checkout` with a Bearer token and a
+scenario. Use a fresh hold for each example.
+
+```json
+{"scenario":"success"}
+```
+
+| Scenario | `simulation.outcome` | Local simulator behavior |
+| --- | --- | --- |
+| `success` | `SUCCEEDED` | Returns a simulated approval |
+| `failure` | `FAILED` | Returns a simulated decline |
+| `delay` | `DELAYED` | Waits 250 ms and returns no final decision |
+
+HTTP 201 means the server created a booking and payment attempt. Both remain
+`PENDING` in all three cases. The response includes the booking ID, hold ID,
+original expiry, both states, and a `simulation` object with the attempt ID,
+amount in paise, currency and outcome. A simulator timeout also maps to
+`DELAYED`. No money moves, and no scenario confirms or releases a seat.
+
+Checkout rechecks every seat and sums the hold's price snapshots. It commits
+the pending records together before calling the simulator. Other transactions
+can reclaim expired seats during the wait. The original hold deadline still
+applies even if the booking remains pending afterward.
+
+Missing authentication returns 401. Missing or other customers' holds return
+404. Expired holds, lost seats, and a second checkout on one hold return 409.
+Invalid scenarios and extra fields such as a price or customer ID return 422.
+Retry keys, payment callbacks, reconciliation, and confirmation are still pending.

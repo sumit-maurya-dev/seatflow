@@ -1,7 +1,10 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, String, UniqueConstraint, text
+from sqlalchemy import (
+    BigInteger, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint,
+    String, UniqueConstraint, text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -83,3 +86,32 @@ class HoldSeat(Base):
     event_id: Mapped[UUID] = mapped_column(nullable=False)
     price_minor: Mapped[int] = mapped_column(nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
+
+
+class Booking(Base):
+    __tablename__ = "bookings"
+    __table_args__ = (
+        UniqueConstraint("hold_id", name="bookings_hold_key"),
+        CheckConstraint("state = 'PENDING'", name="bookings_state_valid"),
+        CheckConstraint("total_minor >= 0", name="bookings_total_nonnegative"),
+        CheckConstraint("currency = 'INR'", name="bookings_currency_inr"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    hold_id: Mapped[UUID] = mapped_column(ForeignKey("holds.id", ondelete="RESTRICT"))
+    state: Mapped[str] = mapped_column(String(10))
+    total_minor: Mapped[int] = mapped_column(BigInteger)
+    currency: Mapped[str] = mapped_column(String(3))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("clock_timestamp()"))
+
+
+class PaymentAttempt(Base):
+    __tablename__ = "payment_attempts"
+    __table_args__ = (
+        UniqueConstraint("booking_id", name="payment_attempts_booking_key"),
+        CheckConstraint("state = 'PENDING'", name="payment_attempts_state_valid"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    booking_id: Mapped[UUID] = mapped_column(ForeignKey("bookings.id", ondelete="RESTRICT"))
+    state: Mapped[str] = mapped_column(String(10))

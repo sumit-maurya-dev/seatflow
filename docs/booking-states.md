@@ -1,9 +1,8 @@
 # Booking state contract
 
-Day 9 supports atomic single/multi-seat holds, allocation history, and derived availability.
-Day 10 adds checkout eligibility validation and explicit bounded cleanup.
-Booking, payment, callbacks, and scheduled cleanup remain deferred.
-The transition tables describe both the current subset and later milestones.
+SeatFlow supports atomic holds, availability, explicit cleanup, and pending
+checkout with a local payment simulator. The transition tables also describe
+planned callback processing, confirmation, and cancellation.
 
 ## Current schema and availability
 
@@ -29,13 +28,31 @@ transaction, rather than an earlier read or a client-supplied available flag,
 must decide whether allocation succeeds. Pagination is not a reservation or an
 atomic snapshot across multiple HTTP requests.
 
-## Planned states and transitions
+## Current checkout transaction
 
-States below are contracts to implement and test in their roadmap milestones.
-Each transition is guarded by ownership, current state, and allocation checks.
-ACTIVE creation, expiry-on-reacquisition, and explicit expiry cleanup are implemented today. The
-database currently accepts hold states ACTIVE and EXPIRED; later states require
-reviewed migrations when confirmation/cancellation are introduced.
+`POST /holds/{hold_id}/checkout` authenticates the customer and repeats the
+eligibility check under ordered seat and hold locks. Migration `0006` allows
+one booking per hold and one payment attempt per booking. The booking uses its
+hold for the customer, event, deadline, and retained per-seat price history.
+It stores the sum in a 64-bit integer because a group can exceed the maximum
+32-bit price of one seat. All prices are in INR paise.
+
+The booking and payment attempt commit together as PENDING. A failed insert
+rolls back both and skips simulation. A second checkout returns 409. Keyed
+replay is planned for Day 12.
+
+Checkout passes the attempt ID, amount, currency, and requested demo scenario
+to the simulator after commit. The simulated outcome appears only in the
+response. A timeout is reported as DELAYED. No result changes either stored
+state yet. Even a simulated approval leaves the original expiry in force.
+Cleanup and reacquisition can expire the hold while the booking stays PENDING.
+Applying a result will require a separate guarded transaction in Day 13.
+
+## States and transitions
+
+The database currently accepts ACTIVE and EXPIRED holds and only PENDING
+bookings and payment attempts. Other transitions below describe planned
+behavior and require further migrations and tests.
 
 | Record | From | To | Condition and effect |
 | --- | --- | --- | --- |
@@ -43,7 +60,7 @@ reviewed migrations when confirmation/cancellation are introduced.
 | Hold | ACTIVE | CONSUMED | Valid payment confirmation before expiry; associated booking becomes CONFIRMED in the same transaction |
 | Hold | ACTIVE | EXPIRED | Database time is at or beyond expiry; release only allocations still belonging to this hold |
 | Hold | ACTIVE | RELEASED | Explicit abandonment/cancellation or terminal checkout failure; release only this hold's allocations |
-| Booking | absent | PENDING | Owner starts checkout for a valid ACTIVE hold; copy fixed prices/currency and record a payment attempt |
+| Booking | absent | PENDING | Owner starts checkout for a valid ACTIVE hold, preserving its seat snapshots and recording the total, currency and payment attempt |
 | Booking | PENDING | CONFIRMED | Recorded successful payment, unexpired hold, and every allocation still owned by that hold |
 | Booking | PENDING | FAILED | Terminal payment failure; release the associated ACTIVE hold |
 | Booking | PENDING | EXPIRED | Hold/checkout deadline reached; no confirmation permitted |
@@ -83,26 +100,23 @@ already be expired or cancelled while its payment attempt is still pending.
   from the payment outcome. Repeated cancellation/callback/refund processing
   cannot create another logical refund. This simulator never transfers money.
 
-## Planned schema responsibilities
+## Schema responsibilities
 
-Hold, HoldSeat, and the current allocation reference exist today; the other
-records remain deferred. Names and later migrations will be reviewed when used.
-
-| Planned record/field | Responsibility |
+| Record or field | Responsibility |
 | --- | --- |
 | Hold (implemented) | Customer, event, state, database-clock expiry and creation time |
 | HoldSeat (implemented) | Historical requested seats and fixed price/currency snapshots; one row per requested seat |
 | EventSeat current allocation reference (implemented) | One authoritative current hold reference per seat, changed under a seat-row lock |
-| Booking / BookingSeat | One customer/event/hold, explicit state, immutable seat/price/currency snapshots |
-| PaymentAttempt | Booking, simulator attempt identity, outcome, separate refund status; delayed result can outlive hold |
+| Booking (implemented) | One hold, PENDING state, total, currency and creation time. Its HoldSeat rows supply the fixed seat prices |
+| PaymentAttempt (implemented) | Attempt ID, booking and PENDING state. Terminal results and refund status are planned |
 | IdempotencyRecord | Unique customer/operation/key, request fingerprint and recorded checkout outcome |
 | Processed callback | Unique simulator event ID; deduplicated in the same transaction as state changes |
 | OutboxEvent | Committed booking transition and eventual confirmation work persisted together |
 
-The planned allocation reference identifies the hold that currently owns the
+The current allocation reference identifies the hold that owns the
 seat. For ACTIVE holds it blocks others until expiry; for CONSUMED holds it
 continues to protect confirmed seats until cancellation releases them. Historical
-HoldSeat or BookingSeat rows alone must not decide current ownership. A stale
+HoldSeat rows alone must not decide current ownership. A stale
 cleanup/cancellation must compare the current reference before clearing it.
 Use event-scoped foreign keys/validation so a hold cannot reference another
 event's seats. A booking cannot span events or currencies. Allocation fields
@@ -115,6 +129,7 @@ must be excluded from public creation/update input.
 | Competing customers cannot own conflicting active allocations | Day 8 PostgreSQL transactions that genuinely compete for one seat |
 | Multi-seat holds are all-or-nothing, with consistent lock ordering | Day 9 overlapping PostgreSQL transactions; rollback leaves no partial allocation |
 | Expired holds never confirm, even if cleanup has not run | Day 10 expiry boundary and cleanup/checkout races; repeat at confirmation in Day 13 |
+| Simulator delay cannot prevent seat reuse | Day 11 independent PostgreSQL session reads committed pending records and reallocates both seats at expiry while simulation waits |
 | A late payment cannot reclaim a reallocated seat | Day 13 delayed success after expiry and a competing successful allocation |
 | Same customer/key/request has one checkout outcome; changed payload conflicts | Day 12 repeated and concurrent checkout requests |
 | Duplicate/out-of-order callbacks cannot regress states or duplicate effects | Day 13 callback tests with recorded event IDs and explicit transition guards |
@@ -131,11 +146,10 @@ seat lock using pg_blocking_pids. Committing the first transaction makes the
 second conflict; rolling back lets the second win without orphaned history.
 Day 9 tests add overlapping multi-seat requests and verify no partial allocations
 after conflicts or rollback. A lock-chain test blocks the higher UUID and shows
-that reversed input has already locked the lower UUID. Cleanup/checkout expiry
-races involving actual booking/payment transitions and recovery remain deferred.
-Day 10 tests cover the expiry guard and explicit cleanup under competing locks;
-the guard must be reused inside the future checkout transaction, not treated as
-a reservation extension or authorization token.
+that reversed input has already locked the lower UUID. Day 10 tests cover the
+expiry guard and explicit cleanup under competing locks. Day 11 tests repeat
+the guard during checkout and check rollback on a payment insert failure.
+Confirmation races and recovery remain deferred.
 
 ## Current allocation transaction
 
@@ -168,4 +182,4 @@ POST /events/{event_id}/holds accepts 1–20 unique seat IDs from one event.
 The single-seat endpoint calls the same allocator with a one-item list. Missing
 or foreign-event seats fail the entire request. Hold history, allocation pointers,
 and expiry-state changes roll back together on any conflict or database failure.
-The HoldSeat schema already supports multiple rows; schema head stays 0005.
+The HoldSeat schema introduced in `0005` supports multiple rows.

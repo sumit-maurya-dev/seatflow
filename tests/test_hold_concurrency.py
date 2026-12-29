@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -186,6 +187,56 @@ def test_cleanup_waits_for_reallocation_and_preserves_new_owner(competing_engine
     with Session(engine) as check:
         assert check.get(EventSeat, seats[0]).current_hold_id == new_id
         assert check.get(Hold, new_id).state == "ACTIVE"
+
+
+def test_delayed_simulation_releases_locks_and_cannot_block_reallocation(competing_engine, race_inventory, monkeypatch):
+    from app import checkout, holds
+    from app.models import Booking, PaymentAttempt
+    from app.schemas import CheckoutInput
+
+    engine = competing_engine
+    customers, event_id, seats = race_inventory
+    with Session(engine) as seed:
+        hold = allocate_seats(seed, customers[0], event_id, seats[:2])
+        hold_id, deadline = hold.id, hold.expires_at
+        seed.commit()
+
+    waiting, resume = threading.Event(), threading.Event()
+
+    def start_checkout():
+        with Session(engine) as session:
+            def pause_simulator(seconds):
+                assert not session.in_transaction()
+                waiting.set()
+                assert resume.wait(timeout=10)
+
+            monkeypatch.setattr(checkout, "sleep", pause_simulator)
+            user = session.get(User, customers[0])
+            return checkout.checkout(hold_id, CheckoutInput(scenario="delay"), session, user)
+
+    # Reserve a different connection before checkout can return its own to the pool.
+    with engine.connect() as connection, ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(start_checkout)
+        try:
+            assert waiting.wait(timeout=5)
+            with Session(connection) as other:
+                booking = other.scalars(select(Booking).where(Booking.hold_id == hold_id)).one()
+                attempt = other.scalars(select(PaymentAttempt).where(PaymentAttempt.booking_id == booking.id)).one()
+                assert booking.state == attempt.state == "PENDING"
+                ids = booking.id, attempt.id
+                other.execute(text("SET LOCAL lock_timeout = '2s'"))
+                monkeypatch.setattr(holds, "database_now", lambda session: deadline)
+                new_hold = allocate_seats(other, customers[1], event_id, seats[:2])
+                new_id = new_hold.id
+                other.commit()
+        finally:
+            resume.set()
+        response = future.result(timeout=5)
+    assert (response.booking_id, response.simulation.attempt_id) == ids
+    assert response.simulation.outcome == "DELAYED"
+    with Session(engine) as check:
+        assert check.get(Hold, hold_id).state == "EXPIRED"
+        assert all(check.get(EventSeat, seat_id).current_hold_id == new_id for seat_id in seats[:2])
 
 
 @pytest.fixture
