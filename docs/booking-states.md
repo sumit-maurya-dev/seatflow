@@ -30,23 +30,43 @@ atomic snapshot across multiple HTTP requests.
 
 ## Current checkout transaction
 
-`POST /holds/{hold_id}/checkout` authenticates the customer and repeats the
-eligibility check under ordered seat and hold locks. Migration `0006` allows
+`POST /holds/{hold_id}/checkout` authenticates the customer. Each new checkout
+rechecks eligibility under ordered seat and hold locks. Migration `0006` allows
 one booking per hold and one payment attempt per booking. The booking uses its
 hold for the customer, event, deadline, and retained per-seat price history.
 It stores the sum in a 64-bit integer because a group can exceed the maximum
 32-bit price of one seat. All prices are in INR paise.
 
-The booking and payment attempt commit together as PENDING. A failed insert
-rolls back both and skips simulation. A second checkout returns 409. Keyed
-replay is planned for Day 12.
+### Checkout retries
 
-Checkout passes the attempt ID, amount, currency, and requested demo scenario
-to the simulator after commit. The simulated outcome appears only in the
-response. A timeout is reported as DELAYED. No result changes either stored
-state yet. Even a simulated approval leaves the original expiry in force.
-Cleanup and reacquisition can expire the hold while the booking stays PENDING.
-Applying a result will require a separate guarded transaction in Day 13.
+Migration `0007` adds `checkout_requests`. Its primary key pairs the authenticated
+customer ID with the case-sensitive `Idempotency-Key` header. The table is
+specific to checkout. The parsed hold UUID and validated scenario describe
+the full request, so JSON whitespace and field order have no effect.
+
+1. Insert the key with PostgreSQL `ON CONFLICT DO NOTHING` before taking seat
+   locks. A competing insert waits for the first transaction. If the first
+   transaction rolls back, the waiting request can claim the key.
+2. The winner validates ownership and expiry, then commits the key, PENDING
+   booking and PENDING payment attempt together. A deferred foreign key checks
+   that the booking for this hold exists at commit. Failed checks and failed
+   inserts release the key and skip simulation. A new key cannot bypass the
+   one-booking-per-hold constraint.
+3. Only the winner calls the simulator, with no open transaction. A short
+   second transaction saves the original 201 response as JSONB before sending
+   it. A simulator timeout produces a saved DELAYED outcome. Both lifecycle
+   states stay PENDING for every scenario. Applying a result is planned for Day 13.
+4. A duplicate compares the hold ID and scenario. Any change returns 409.
+   A match replays the saved response without checking live eligibility again.
+   This is a historical receipt. Cleanup and reacquisition can still expire the
+   hold, and replay cannot disturb a new allocation.
+
+While the response is missing, a matching retry checks again every 50 ms for
+up to one second, releasing the database connection between reads. It then
+returns 202 with the original booking and attempt IDs and `Retry-After: 1`.
+A crash after the booking commits but before the response is saved can leave
+the result unavailable indefinitely. Retries never repeat the payment call.
+There is no automatic reconciliation or record expiry.
 
 ## States and transitions
 
@@ -109,7 +129,7 @@ already be expired or cancelled while its payment attempt is still pending.
 | EventSeat current allocation reference (implemented) | One authoritative current hold reference per seat, changed under a seat-row lock |
 | Booking (implemented) | One hold, PENDING state, total, currency and creation time. Its HoldSeat rows supply the fixed seat prices |
 | PaymentAttempt (implemented) | Attempt ID, booking and PENDING state. Terminal results and refund status are planned |
-| IdempotencyRecord | Unique customer/operation/key, request fingerprint and recorded checkout outcome |
+| CheckoutRequest (implemented) | Customer and key, original hold and scenario, saved checkout response |
 | Processed callback | Unique simulator event ID; deduplicated in the same transaction as state changes |
 | OutboxEvent | Committed booking transition and eventual confirmation work persisted together |
 
@@ -131,7 +151,7 @@ must be excluded from public creation/update input.
 | Expired holds never confirm, even if cleanup has not run | Day 10 expiry boundary and cleanup/checkout races; repeat at confirmation in Day 13 |
 | Simulator delay cannot prevent seat reuse | Day 11 independent PostgreSQL session reads committed pending records and reallocates both seats at expiry while simulation waits |
 | A late payment cannot reclaim a reallocated seat | Day 13 delayed success after expiry and a competing successful allocation |
-| Same customer/key/request has one checkout outcome; changed payload conflicts | Day 12 repeated and concurrent checkout requests |
+| Retries share one checkout outcome and changed requests conflict | Day 12 PostgreSQL tests observe competing key inserts, replay, conflicting holds and rollback. API tests cover customer isolation and an interrupted response |
 | Duplicate/out-of-order callbacks cannot regress states or duplicate effects | Day 13 callback tests with recorded event IDs and explicit transition guards |
 | Customers see/cancel only their own bookings; organizers edit only their events | Day 14 customer isolation; event ownership tests already implemented |
 | Repeated cancellation/refund processing is safe and seats release conditionally | Day 14 terminal-state and ownership checks |

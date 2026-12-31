@@ -212,7 +212,7 @@ def test_delayed_simulation_releases_locks_and_cannot_block_reallocation(competi
 
             monkeypatch.setattr(checkout, "sleep", pause_simulator)
             user = session.get(User, customers[0])
-            return checkout.checkout(hold_id, CheckoutInput(scenario="delay"), session, user)
+            return checkout.checkout(hold_id, CheckoutInput(scenario="delay"), session, user, "delayed-checkout")
 
     # Reserve a different connection before checkout can return its own to the pool.
     with engine.connect() as connection, ThreadPoolExecutor(max_workers=1) as executor:
@@ -237,6 +237,71 @@ def test_delayed_simulation_releases_locks_and_cannot_block_reallocation(competi
     with Session(engine) as check:
         assert check.get(Hold, hold_id).state == "EXPIRED"
         assert all(check.get(EventSeat, seat_id).current_hold_id == new_id for seat_id in seats[:2])
+
+
+@pytest.mark.parametrize("case", ["matching", "different_hold", "first_rolls_back"])
+def test_competing_checkout_keys(competing_engine, race_inventory, monkeypatch, case):
+    from app import checkout
+    from app.models import Booking, CheckoutRequest, PaymentAttempt
+    from app.schemas import CheckoutInput
+
+    engine = competing_engine
+    customers, event_id, seats = race_inventory
+    with Session(engine) as seed:
+        first_id = allocate_seats(seed, customers[0], event_id, seats[:1]).id
+        other_id = allocate_seats(seed, customers[0], event_id, seats[1:]).id
+        seed.commit()
+
+    pids, calls = Queue(), []
+    simulate = checkout.simulate_payment
+
+    def record_payment(attempt_id, *args):
+        calls.append(attempt_id)
+        return simulate(attempt_id, *args)
+
+    monkeypatch.setattr(checkout, "simulate_payment", record_payment)
+
+    def request(hold_id):
+        with Session(engine) as session:
+            session.execute(text("SET LOCAL lock_timeout = '15s'"))
+            pids.put(session.scalar(select(func.pg_backend_pid())))
+            user = session.get(User, customers[0])
+            try:
+                return checkout.checkout(hold_id, CheckoutInput(scenario="delay"), session, user, "shared")
+            except HTTPException as error:
+                return error.status_code
+
+    with Session(engine) as gate, ThreadPoolExecutor(max_workers=2) as executor:
+        gate_pid = gate.scalar(select(func.pg_backend_pid()))
+        seat = gate.get(EventSeat, seats[0], with_for_update=True)
+        first = executor.submit(request, first_id)
+        try:
+            # The first checkout owns the key but cannot validate the gated seat yet.
+            first_pid = pids.get(timeout=5)
+            wait_for_blocker(engine, gate_pid, first_pid)
+            second = executor.submit(request, first_id if case == "matching" else other_id)
+            wait_for_blocker(engine, first_pid, pids.get(timeout=5))
+            if case == "first_rolls_back":
+                seat.current_hold_id = None
+            gate.commit()
+        finally:
+            gate.rollback()
+        a, b = first.result(timeout=10), second.result(timeout=10)
+    if case == "matching":
+        assert a == b
+    elif case == "different_hold":
+        assert b == 409
+    else:
+        assert a == 409
+    winner = b if case == "first_rolls_back" else a
+    assert winner.hold_id == (other_id if case == "first_rolls_back" else first_id)
+    assert calls == [winner.simulation.attempt_id]
+    with Session(engine) as check:
+        record = check.get(CheckoutRequest, (customers[0], "shared"))
+        assert record.response == winner.model_dump(mode="json")
+        bookings = select(Booking.id).where(Booking.hold_id.in_([first_id, other_id]))
+        assert check.scalars(bookings).all() == [winner.booking_id]
+        assert check.scalars(select(PaymentAttempt.id).where(PaymentAttempt.booking_id == winner.booking_id)).all() == calls
 
 
 @pytest.fixture

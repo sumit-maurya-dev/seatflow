@@ -183,7 +183,7 @@ lexically by label then seat ID (for example A1, A10, A2). Responses use
 Reading availability does not reserve a seat or promise a later allocation.
 See [the booking state contract](docs/booking-states.md) for the current schema,
 planned hold/booking/payment transitions, expiry and late-payment policy, and
-the tests required before those guarantees can be claimed. Schema head is `0006`.
+the tests required before those guarantees can be claimed. Schema head is `0007`.
 
 ## Single-seat holds
 
@@ -241,8 +241,8 @@ Bearer token checks ACTIVE state, expiry, and ownership of every historical
 seat under ordered seat/hold locks. It returns the hold on success, 409 when
 expired or allocation is lost, and 404 for missing/other customers' holds.
 Expiry is inclusive: at `expires_at` eligibility fails even without cleanup.
-This check releases its locks before replying. Checkout repeats the check in
-its own transaction, even if the earlier request succeeded.
+This check releases its locks before replying. A new checkout repeats the check
+in its own transaction, even if the earlier request succeeded.
 
 Run cleanup explicitly from the project directory:
 
@@ -264,11 +264,16 @@ between cleanup and eligibility checks, and cleanup versus reallocation.
 
 ## Pending checkout and simulated payments
 
-Apply migration `0006` with `alembic upgrade head`. As the customer who owns
-the hold, send `POST /holds/{hold_id}/checkout` with a Bearer token and a
-scenario. Use a fresh hold for each example.
+Apply migration `0007` with `alembic upgrade head`. As the customer who owns
+the hold, send a Bearer token and one `Idempotency-Key` header. Generate a new
+key for each checkout and keep it for retries. A UUID works well.
 
-```json
+```http
+POST /holds/{hold_id}/checkout
+Authorization: Bearer <access token>
+Idempotency-Key: demo-order-42
+Content-Type: application/json
+
 {"scenario":"success"}
 ```
 
@@ -284,12 +289,35 @@ original expiry, both states, and a `simulation` object with the attempt ID,
 amount in paise, currency and outcome. A simulator timeout also maps to
 `DELAYED`. No money moves, and no scenario confirms or releases a seat.
 
-Checkout rechecks every seat and sums the hold's price snapshots. It commits
+New checkout requests recheck every seat and sum the hold's price snapshots. SeatFlow commits
 the pending records together before calling the simulator. Other transactions
 can reclaim expired seats during the wait. The original hold deadline still
 applies even if the booking remains pending afterward.
 
-Missing authentication returns 401. Missing or other customers' holds return
-404. Expired holds, lost seats, and a second checkout on one hold return 409.
+Missing authentication returns 401. A new checkout returns 404 for a missing
+hold or another customer's hold and 409 for an expired hold or lost seats.
 Invalid scenarios and extra fields such as a price or customer ID return 422.
-Retry keys, payment callbacks, reconciliation, and confirmation are still pending.
+Payment callbacks, reconciliation, and confirmation are still planned.
+
+### Retrying a checkout
+
+Keys are case-sensitive and scoped to the signed-in customer and checkout
+operation. Use 1–128 ASCII letters, digits, periods, underscores, colons or
+hyphens. A missing, repeated or invalid header returns 422.
+
+| Request | Result |
+| --- | --- |
+| Same customer, key, hold and scenario | Original 201 response, including the same booking ID, attempt ID and simulator result |
+| Same customer and key with a different hold or scenario | 409 conflict |
+| New key on an already checked-out hold | 409 conflict |
+| Different customers using the same key | Each can check out their own hold independently |
+| First checkout rolls back before creating the booking | The key is available again |
+
+A replay returns the original response even after expiry. It never renews
+the hold, reclaims seats or calls the simulator again. If the original
+simulation is still outstanding, a matching retry waits briefly. After one
+second it can return 202 with `booking_id`, `attempt_id` and `Retry-After: 1`.
+Retry with the same key and body. An interruption before the response is
+saved can leave that checkout at 202 indefinitely. No automatic recovery
+or key expiry is configured. Bookings created before migration `0007` have
+no key to replay.

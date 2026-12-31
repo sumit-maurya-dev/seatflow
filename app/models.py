@@ -5,6 +5,7 @@ from sqlalchemy import (
     BigInteger, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint,
     String, UniqueConstraint, text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -115,3 +116,18 @@ class PaymentAttempt(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     booking_id: Mapped[UUID] = mapped_column(ForeignKey("bookings.id", ondelete="RESTRICT"))
     state: Mapped[str] = mapped_column(String(10))
+
+
+class CheckoutRequest(Base):
+    __tablename__ = "checkout_requests"
+    __table_args__ = (
+        CheckConstraint("key ~ '^[A-Za-z0-9._:-]+$'", name="checkout_requests_key_format"),
+        CheckConstraint("scenario IN ('success', 'failure', 'delay')", name="checkout_requests_scenario_valid"),
+    )
+
+    customer_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), primary_key=True)
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    # Claim the key first. The booking for this hold must exist by commit.
+    hold_id: Mapped[UUID] = mapped_column(ForeignKey("bookings.hold_id", deferrable=True, initially="DEFERRED"))
+    scenario: Mapped[str] = mapped_column(String(7))
+    response: Mapped[dict | None] = mapped_column(JSONB)
