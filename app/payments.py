@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app import holds
+from app.bookings import lock_booking
 from app.models import Booking, PaymentAttempt, PaymentCallback
 from app.schemas import CallbackInput, CallbackResponse
 
@@ -49,10 +50,7 @@ def apply_callback(session: Session, event: CallbackInput) -> CallbackResponse:
     if hold_id is None:
         raise HTTPException(status_code=404, detail="Payment attempt not found")
 
-    hold, seats, owns_all = holds.lock_allocation(session, hold_id)
-    booking = session.scalar(select(Booking).where(Booking.hold_id == hold_id)
-                             .with_for_update().execution_options(populate_existing=True))
-    attempt = session.get(PaymentAttempt, event.attempt_id, with_for_update=True, populate_existing=True)
+    hold, seats, owns_all, booking, attempt = lock_booking(session, hold_id)
     if event.amount_minor != booking.total_minor or event.currency != booking.currency:
         raise HTTPException(status_code=409, detail="Payment does not match booking total")
 
@@ -75,9 +73,7 @@ def apply_callback(session: Session, event: CallbackInput) -> CallbackResponse:
             if hold.state == "ACTIVE":
                 hold.state = "EXPIRED" if booking.state == "EXPIRED" else "RELEASED"
             if hold.state in ("EXPIRED", "RELEASED"):
-                for seat in seats:
-                    if seat.current_hold_id == hold.id:
-                        seat.current_hold_id = None
+                holds.release_seats(seats, hold.id)
 
     return CallbackResponse(event_id=event.event_id, attempt_id=attempt.id, booking_id=booking.id,
                             disposition=disposition, booking_state=booking.state,

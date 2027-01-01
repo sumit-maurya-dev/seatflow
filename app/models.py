@@ -93,7 +93,9 @@ class Booking(Base):
     __tablename__ = "bookings"
     __table_args__ = (
         UniqueConstraint("hold_id", name="bookings_hold_key"),
-        CheckConstraint("state IN ('PENDING', 'CONFIRMED', 'FAILED', 'EXPIRED')", name="bookings_state_valid"),
+        CheckConstraint("state IN ('PENDING', 'CONFIRMED', 'FAILED', 'EXPIRED', 'CANCELLED')",
+                        name="bookings_state_valid"),
+        CheckConstraint("(state = 'CANCELLED') = (cancelled_at IS NOT NULL)", name="bookings_cancellation_valid"),
         CheckConstraint("total_minor >= 0", name="bookings_total_nonnegative"),
         CheckConstraint("currency = 'INR'", name="bookings_currency_inr"),
     )
@@ -104,6 +106,7 @@ class Booking(Base):
     total_minor: Mapped[int] = mapped_column(BigInteger)
     currency: Mapped[str] = mapped_column(String(3))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("clock_timestamp()"))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class PaymentAttempt(Base):

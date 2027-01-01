@@ -117,8 +117,34 @@ class SimulatedPayment(BaseModel):
     outcome: Literal["SUCCEEDED", "FAILED", "DELAYED"]
 
 
-BookingState = Literal["PENDING", "CONFIRMED", "FAILED", "EXPIRED"]
+BookingState = Literal["PENDING", "CONFIRMED", "FAILED", "EXPIRED", "CANCELLED"]
 PaymentState = Literal["PENDING", "SUCCEEDED", "FAILED"]
+
+
+class CancellationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class BookingSeatResponse(HoldSeatResponse):
+    label: str
+
+
+class BookingResponse(BaseModel):
+    booking_id: UUID
+    hold_id: UUID
+    event_id: UUID
+    event_title: str
+    venue: str
+    starts_at: AwareDatetime
+    created_at: AwareDatetime
+    hold_expires_at: AwareDatetime
+    cancelled_at: AwareDatetime | None
+    booking_state: BookingState
+    payment_state: PaymentState
+    refund_status: Literal["NONE", "REQUIRED"]
+    total_minor: int
+    currency: Literal["INR"]
+    seats: list[BookingSeatResponse]
 
 
 class CheckoutResponse(BaseModel):

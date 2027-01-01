@@ -96,7 +96,7 @@ def hold_detail(hold_id: UUID, session: DatabaseSession, user: CurrentUser):
 
 
 def lock_allocation(session: Session, hold_id: UUID):
-    """Use the same seat-then-hold lock order for checkout and payment callbacks."""
+    """Use the same seat-then-hold lock order for checkout, callbacks and cancellation."""
     history = session.scalars(select(HoldSeat.seat_id).where(HoldSeat.hold_id == hold_id)).all()
     seats = session.scalars(select(EventSeat).where(EventSeat.id.in_(history)).order_by(EventSeat.id)
                             .with_for_update().execution_options(populate_existing=True)).all()
@@ -104,6 +104,12 @@ def lock_allocation(session: Session, hold_id: UUID):
                           .execution_options(populate_existing=True))
     owns_all = bool(seats) and len(seats) == len(history) and all(s.current_hold_id == hold_id for s in seats)
     return hold, seats, owns_all
+
+
+def release_seats(seats: list[EventSeat], hold_id: UUID):
+    for seat in seats:
+        if seat.current_hold_id == hold_id:
+            seat.current_hold_id = None
 
 
 def require_checkout_eligible(session: Session, customer_id: UUID, hold_id: UUID) -> Hold:

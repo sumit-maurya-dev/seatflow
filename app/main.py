@@ -5,6 +5,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.accounts import router
+from app.bookings import router as bookings_router
 from app.checkout import router as checkout_router
 from app.config import jwt_secret
 from app.events import router as events_router
@@ -21,6 +22,7 @@ async def lifespan(app):
 
 app = FastAPI(title="SeatFlow", lifespan=lifespan)
 app.include_router(router)
+app.include_router(bookings_router)
 app.include_router(events_router)
 app.include_router(seats_router)
 app.include_router(holds_router)

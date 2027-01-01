@@ -1,7 +1,7 @@
 # Booking state contract
 
-SeatFlow supports atomic holds, explicit cleanup, retry-safe checkout and
-confirmation through simulated payment callbacks. Cancellation remains planned.
+SeatFlow supports atomic holds, explicit cleanup, retry-safe checkout,
+confirmation through simulated payment callbacks, customer history and cancellation.
 
 ## Current schema and availability
 
@@ -98,10 +98,35 @@ attempt followed by a contradictory success remains FAILED. Its conflict
 record is available for review. The first accepted success after expiry
 instead settles a pending payment as SUCCEEDED and sets refund status REQUIRED.
 
-## States and transitions
+## Customer history and cancellation
 
-Migration `0008` enables the following transitions except those involving
-CANCELLED. Cancellation requires a later migration.
+History and detail filter bookings by the authenticated customer's hold before
+pagination or lookup. An organizer has no additional access. A page contains
+whole bookings and their historical seat prices, even after release and resale.
+Event details reflect the current event. Reads derive EXPIRED for PENDING
+bookings at or beyond the hold deadline using PostgreSQL statement time.
+This leaves the original checkout receipt and stored states unchanged.
+
+Cancellation checks ownership before locking, then follows the callback lock
+order of seats by UUID, hold, booking and payment attempt. It rereads the
+state under those locks and samples the database clock. A pending booking
+requires a live ACTIVE hold. A confirmed booking can be cancelled even after
+the original hold deadline. FAILED and EXPIRED bookings return 409.
+
+Migration `0009` requires a cancellation timestamp exactly when the booking
+is CANCELLED. The first cancellation saves that time, releases only seat
+references still pointing to the booking's hold and flags any successful
+payment for simulated refund review. All writes commit or roll back together.
+Cancelling a pending booking changes its hold to RELEASED. Cancelling a
+confirmed booking preserves CONSUMED as historical evidence of confirmation.
+
+Repeat requests return the current booking without changing the timestamp,
+seat assignments or refund status. If payment wins the race, cancellation
+handles the confirmed booking. If cancellation wins, a subsequent success
+marks the payment SUCCEEDED and requires review without restoring the seats.
+A subsequent decline also leaves the booking CANCELLED.
+
+## States and transitions
 
 | Record | From | To | Condition and effect |
 | --- | --- | --- | --- |
@@ -146,8 +171,8 @@ already be expired or cancelled while its payment attempt is still pending.
   Record a separate simulated refund requirement for that successful payment.
 - Refund status lives on the payment attempt. It starts at NONE and can be
   REQUIRED only for SUCCEEDED payments. Repeated callbacks cannot create an
-  additional refund requirement. Cancellation and refund execution remain
-  planned. This simulator never transfers money.
+  additional refund requirement. Cancellation of a paid booking sets REQUIRED.
+  The simulator never transfers money or executes refunds.
 
 ## Schema responsibilities
 
@@ -156,7 +181,7 @@ already be expired or cancelled while its payment attempt is still pending.
 | Hold (implemented) | Customer, event, state, database-clock expiry and creation time |
 | HoldSeat (implemented) | Historical requested seats and fixed price/currency snapshots; one row per requested seat |
 | EventSeat current allocation reference (implemented) | One authoritative current hold reference per seat, changed under a seat-row lock |
-| Booking (implemented) | One hold, booking state, total, currency and creation time. Its HoldSeat rows supply the fixed seat prices |
+| Booking (implemented) | One hold, booking state, total, currency, creation time and optional cancellation time. HoldSeat rows supply the fixed prices |
 | PaymentAttempt (implemented) | Attempt ID, booking, payment state and separate refund status |
 | CheckoutRequest (implemented) | Customer and key, original hold and scenario, saved checkout response |
 | PaymentCallback (implemented) | Global event UUID, attempt, reported outcome, disposition and receipt time |
@@ -182,8 +207,8 @@ must be excluded from public creation/update input.
 | A late payment cannot reclaim a reallocated seat | Day 13 delayed success after expiry and a competing successful allocation |
 | Retries share one checkout outcome and changed requests conflict | Day 12 PostgreSQL tests observe competing key inserts, replay, conflicting holds and rollback. API tests cover customer isolation and an interrupted response |
 | Duplicate/out-of-order callbacks cannot regress states or duplicate effects | Day 13 callback tests with recorded event IDs and explicit transition guards |
-| Customers see/cancel only their own bookings; organizers edit only their events | Day 14 customer isolation; event ownership tests already implemented |
-| Repeated cancellation/refund processing is safe and seats release conditionally | Day 14 terminal-state and ownership checks |
+| Customers see and cancel only their own bookings | Day 14 list, detail and cancellation tests include the event organizer as another customer |
+| Cancellation releases seats once and preserves any newer owner | Day 14 tests cover rollback, reallocation, competing cancellations and both orders of a successful payment race |
 | Background delivery failure never erases a valid booking | Days 15-16 transactional outbox, retry/deduplication, crash/restart tests |
 
 Use short PostgreSQL transactions and a consistent seat-lock order. Never hold

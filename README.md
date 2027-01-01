@@ -1,8 +1,8 @@
 # SeatFlow
 
 An event-ticket booking backend built with Python, FastAPI, and PostgreSQL.
-Customers can hold fixed-price seats at organizer-owned events and confirm a
-booking through a local payment simulator. No money moves.
+Customers can hold fixed-price seats, confirm a booking through a local payment
+simulator, view their booking history and cancel a booking. No money moves.
 All current functionality runs locally without paid services.
 
 ## Setup
@@ -183,7 +183,7 @@ lexically by label then seat ID (for example A1, A10, A2). Responses use
 Reading availability does not reserve a seat or promise a later allocation.
 See [the booking state contract](docs/booking-states.md) for the current schema,
 planned hold/booking/payment transitions, expiry and late-payment policy, and
-the tests required before those guarantees can be claimed. Schema head is `0008`.
+the tests required before those guarantees can be claimed. Schema head is `0009`.
 
 ## Single-seat holds
 
@@ -205,7 +205,7 @@ SELECT FOR UPDATE serializes competing requests for the same seat. Hold history,
 price snapshots, and the current allocation pointer commit or roll back together.
 At or after expiry, another request may mark an ACTIVE hold EXPIRED and replace
 its allocation under the same lock. A CONSUMED hold protects confirmed seats
-beyond the original deadline. Reads do not clean up state, so an elapsed hold
+beyond the original deadline until cancellation. Reads do not clean up state, so an elapsed hold
 can still report stored state ACTIVE while its deadline makes it ineffective.
 Availability remains advisory and cannot guarantee a later hold.
 
@@ -266,7 +266,7 @@ between cleanup and eligibility checks, and cleanup versus reallocation.
 
 ## Checkout and simulated payments
 
-Apply migration `0008` with `alembic upgrade head`. As the customer who owns
+Apply migrations through `0009` with `alembic upgrade head`. As the customer who owns
 the hold, send a Bearer token and one `Idempotency-Key` header. Generate a new
 key for each checkout and keep it for retries. A UUID works well.
 
@@ -368,9 +368,44 @@ Success at or after expiry leaves the booking EXPIRED and marks the payment
 SUCCEEDED with refund status REQUIRED. This flag is for simulated review only.
 The callback cannot reclaim seats from another customer. Retrying checkout
 still returns the original receipt, even after a callback changes the booking.
-Cancellation, booking history and refund execution are outside the current API.
 
 Migration `0008` preserves existing pending records and checkout receipts.
 It does not automatically apply older simulation results. Downgrading to
 `0007` fails if existing states cannot be represented by the older schema.
 Use a disposable database for migration round trips.
+
+## Customer booking history and cancellation
+
+Use the customer's Bearer token for these requests. Copy `booking_id` from
+the checkout response or the history list.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| GET | `/bookings?limit=20&offset=0` | Your bookings, newest first |
+| GET | `/bookings/{booking_id}` | One booking with current payment and refund status |
+| POST | `/bookings/{booking_id}/cancel` | Cancel the booking with an empty body or `{}` |
+
+History includes current event details, original seat prices and total in paise,
+the hold deadline, and creation and cancellation times. A checkout retry still
+returns the original receipt. Use booking detail to see subsequent callbacks
+and cancellations. History shows elapsed pending bookings as EXPIRED even
+before cleanup runs. Reads do not change stored state.
+
+Pagination counts whole bookings, with limits from 1 to 100 and a nonnegative
+offset. An empty page returns `[]`. Results use descending creation time and
+booking UUID to break ties. Missing authentication returns 401. Missing and
+other customers' bookings both return 404, including for the event organizer.
+Malformed IDs, invalid pagination and extra cancellation fields return 422.
+
+| Booking before cancellation | Outcome |
+| --- | --- |
+| PENDING, before the hold deadline | 200, CANCELLED. The hold is released and the payment can still settle |
+| CONFIRMED | 200, CANCELLED. The payment stays SUCCEEDED with refund status REQUIRED |
+| CANCELLED | 200 with the original cancellation time and current payment status |
+| FAILED or EXPIRED, including the exact deadline for pending bookings | 409 with no cancellation |
+
+Cancellation releases only seats still allocated to that booking. Repeating it
+cannot affect a new customer. A successful payment arriving after cancellation
+requires refund review and leaves the booking CANCELLED. Refunds are simulated
+flags only. Migration `0009` preserves previous bookings. A downgrade to `0008`
+is rejected if cancelled bookings exist.

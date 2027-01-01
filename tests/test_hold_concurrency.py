@@ -416,6 +416,58 @@ def test_confirmation_races_expired_seat_reallocation(
             assert check.get(EventSeat, seats[0]).current_hold_id == replacement
 
 
+@pytest.mark.parametrize("first_action,second_action", [
+    ("cancel", "cancel"), ("cancel", "payment"), ("payment", "cancel"),
+])
+def test_cancellation_serializes_with_retries_and_payment(
+    competing_engine, race_inventory, pending_callback, first_action, second_action,
+):
+    from app.bookings import cancel_booking
+    from app.models import Booking, PaymentAttempt
+    from app.payments import apply_callback
+
+    engine = competing_engine
+    customers, _, seats = race_inventory
+    receipt, event = pending_callback
+    pids = Queue()
+
+    def perform(session, action):
+        if action == "payment":
+            return apply_callback(session, event)
+        return cancel_booking(session, customers[0], receipt.booking_id)
+
+    def contender():
+        with Session(engine) as session, session.begin():
+            session.execute(text("SET LOCAL lock_timeout = '10s'"))
+            pids.put(session.scalar(select(func.pg_backend_pid())))
+            return perform(session, second_action)
+
+    with Session(engine) as first, ThreadPoolExecutor(max_workers=1) as executor:
+        blocker = first.scalar(select(func.pg_backend_pid()))
+        initial = perform(first, first_action)
+        future = executor.submit(contender)
+        try:
+            wait_for_blocker(engine, blocker, pids.get(timeout=5))
+            first.commit()
+        finally:
+            first.rollback()
+        later = future.result(timeout=10)
+
+    assert later.booking_state == "CANCELLED"
+    if first_action == second_action:
+        assert initial == later
+    else:
+        assert later.payment_state == "SUCCEEDED" and later.refund_status == "REQUIRED"
+    with Session(engine) as check:
+        booking = check.get(Booking, receipt.booking_id)
+        payment = check.get(PaymentAttempt, event.attempt_id)
+        cancellation = initial if first_action == "cancel" else later
+        assert booking.state == "CANCELLED" and booking.cancelled_at == cancellation.cancelled_at
+        assert payment.state == later.payment_state and payment.refund_status == later.refund_status
+        assert check.get(Hold, receipt.hold_id).state == ("CONSUMED" if first_action == "payment" else "RELEASED")
+        assert all(check.get(EventSeat, seat_id).current_hold_id is None for seat_id in seats[:2])
+
+
 @pytest.fixture
 def race_inventory(competing_engine):
     with Session(competing_engine) as session:
