@@ -234,6 +234,7 @@ def test_delayed_simulation_releases_locks_and_cannot_block_reallocation(competi
         response = future.result(timeout=5)
     assert (response.booking_id, response.simulation.attempt_id) == ids
     assert response.simulation.outcome == "DELAYED"
+    assert response.booking_state == "EXPIRED" and response.payment_state == "PENDING"
     with Session(engine) as check:
         assert check.get(Hold, hold_id).state == "EXPIRED"
         assert all(check.get(EventSeat, seat_id).current_hold_id == new_id for seat_id in seats[:2])
@@ -298,10 +299,121 @@ def test_competing_checkout_keys(competing_engine, race_inventory, monkeypatch, 
     assert calls == [winner.simulation.attempt_id]
     with Session(engine) as check:
         record = check.get(CheckoutRequest, (customers[0], "shared"))
-        assert record.response == winner.model_dump(mode="json")
+        assert record.response == winner.model_dump(mode="json", exclude_none=True)
         bookings = select(Booking.id).where(Booking.hold_id.in_([first_id, other_id]))
         assert check.scalars(bookings).all() == [winner.booking_id]
         assert check.scalars(select(PaymentAttempt.id).where(PaymentAttempt.booking_id == winner.booking_id)).all() == calls
+
+
+@pytest.fixture
+def pending_callback(competing_engine, race_inventory):
+    from app.checkout import checkout
+    from app.schemas import CallbackInput, CheckoutInput
+
+    customers, event_id, seats = race_inventory
+    with Session(competing_engine) as session:
+        hold = allocate_seats(session, customers[0], event_id, seats[:2])
+        hold_id = hold.id
+        session.commit()
+        receipt = checkout(hold_id, CheckoutInput(scenario="delay"), session,
+                           session.get(User, customers[0]), "pending")
+    return receipt, CallbackInput(event_id=uuid4(), attempt_id=receipt.simulation.attempt_id,
+                                  amount_minor=200, currency="INR", outcome="SUCCEEDED")
+
+
+@pytest.mark.parametrize("same_event", [True, False])
+def test_competing_callbacks_only_apply_once(competing_engine, pending_callback, same_event):
+    from app.models import PaymentCallback
+    from app.payments import apply_callback
+
+    engine = competing_engine
+    receipt, event = pending_callback
+    second = event if same_event else event.model_copy(update={"event_id": uuid4(), "outcome": "FAILED"})
+    pids = Queue()
+
+    def deliver_again():
+        with Session(engine) as session, session.begin():
+            session.execute(text("SET LOCAL lock_timeout = '10s'"))
+            pids.put(session.scalar(select(func.pg_backend_pid())))
+            return apply_callback(session, second)
+
+    with Session(engine) as first, ThreadPoolExecutor(max_workers=1) as executor:
+        blocker = first.scalar(select(func.pg_backend_pid()))
+        assert apply_callback(first, event).disposition == "APPLIED"
+        future = executor.submit(deliver_again)
+        try:
+            wait_for_blocker(engine, blocker, pids.get(timeout=5))
+            first.commit()
+        finally:
+            first.rollback()
+        result = future.result(timeout=10)
+    assert result.disposition == ("DUPLICATE" if same_event else "CONFLICT")
+    assert result.booking_id == receipt.booking_id and result.booking_state == "CONFIRMED"
+    assert result.payment_state == "SUCCEEDED" and result.refund_status == "NONE"
+    with Session(engine) as check:
+        results = check.scalars(select(PaymentCallback.disposition).where(
+            PaymentCallback.attempt_id == event.attempt_id)).all()
+        assert sorted(results) == (["APPLIED"] if same_event else ["APPLIED", "CONFLICT"])
+
+
+@pytest.mark.parametrize("payment_first", [True, False])
+def test_confirmation_races_expired_seat_reallocation(
+    competing_engine, race_inventory, pending_callback, monkeypatch, payment_first,
+):
+    from app import holds
+    from app.models import Booking, PaymentAttempt
+    from app.payments import apply_callback
+
+    engine = competing_engine
+    customers, event_id, seats = race_inventory
+    receipt, event = pending_callback
+    pids = Queue()
+
+    def operation(session, payment):
+        if payment:
+            return apply_callback(session, event)
+        try:
+            return allocate_seats(session, customers[1], event_id, seats[:1]).id
+        except HTTPException as error:
+            assert error.status_code == 409
+            return None
+
+    def contender():
+        with Session(engine) as session, session.begin():
+            session.execute(text("SET LOCAL lock_timeout = '10s'"))
+            pids.put(session.scalar(select(func.pg_backend_pid())))
+            return operation(session, not payment_first)
+
+    with Session(engine) as first, ThreadPoolExecutor(max_workers=1) as executor:
+        blocker = first.scalar(select(func.pg_backend_pid()))
+        if not payment_first:
+            monkeypatch.setattr(holds, "database_now", lambda session: receipt.expires_at)
+        initial = operation(first, payment_first)
+        if payment_first:
+            monkeypatch.setattr(holds, "database_now", lambda session: receipt.expires_at)
+        future = executor.submit(contender)
+        try:
+            wait_for_blocker(engine, blocker, pids.get(timeout=5))
+            first.commit()
+        finally:
+            first.rollback()
+        later = future.result(timeout=10)
+    payment, replacement = (initial, later) if payment_first else (later, initial)
+    assert payment.payment_state == "SUCCEEDED"
+    with Session(engine) as check:
+        booking = check.get(Booking, receipt.booking_id)
+        attempt = check.get(PaymentAttempt, event.attempt_id)
+        pointers = [check.get(EventSeat, seat_id).current_hold_id for seat_id in seats[:2]]
+        if payment_first:
+            assert replacement is None and pointers == [receipt.hold_id, receipt.hold_id]
+            assert booking.state == "CONFIRMED" and attempt.refund_status == "NONE"
+        else:
+            assert replacement is not None and pointers == [replacement, None]
+            assert check.get(Hold, replacement).customer_id == customers[1]
+            assert booking.state == "EXPIRED" and attempt.refund_status == "REQUIRED"
+            assert apply_callback(check, event).disposition == "DUPLICATE"
+            check.commit()
+            assert check.get(EventSeat, seats[0]).current_hold_id == replacement
 
 
 @pytest.fixture

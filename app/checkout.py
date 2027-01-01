@@ -1,6 +1,6 @@
 from time import monotonic, sleep
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -11,7 +11,8 @@ from sqlalchemy.orm import Session
 
 from app.holds import CurrentUser, DatabaseSession, require_checkout_eligible
 from app.models import Booking, CheckoutRequest, PaymentAttempt
-from app.schemas import CheckoutInput, CheckoutResponse, PaymentScenario, SimulatedPayment
+from app.payments import apply_callback
+from app.schemas import CallbackInput, CheckoutInput, CheckoutResponse, PaymentScenario, SimulatedPayment
 
 router = APIRouter(tags=["checkout"])
 
@@ -32,7 +33,8 @@ def simulate_payment(
     if scenario == "delay":
         sleep(0.25)
     outcomes = {"success": "SUCCEEDED", "failure": "FAILED", "delay": "DELAYED"}
-    return SimulatedPayment(attempt_id=attempt_id, amount_minor=amount_minor,
+    return SimulatedPayment(event_id=None if scenario == "delay" else uuid4(),
+                            attempt_id=attempt_id, amount_minor=amount_minor,
                             currency=currency, outcome=outcomes[scenario])
 
 
@@ -60,6 +62,7 @@ def replay_checkout(session: Session, customer_id: UUID, key: str, hold_id: UUID
 
 
 @router.post("/holds/{hold_id}/checkout", response_model=CheckoutResponse, status_code=201,
+             response_model_exclude_none=True,
              responses={202: {"description": "Checkout recorded, simulator result unavailable"}})
 def checkout(
     hold_id: UUID, data: CheckoutInput, session: DatabaseSession, user: CurrentUser,
@@ -103,12 +106,21 @@ def checkout(
         # A lost response is not evidence of a declined payment.
         simulation = SimulatedPayment(attempt_id=attempt_id, amount_minor=total,
                                       currency=currency, outcome="DELAYED")
-    response = CheckoutResponse(booking_id=booking_id, hold_id=hold_id, expires_at=expires_at,
-                                booking_state="PENDING", payment_state="PENDING", simulation=simulation)
     with session.begin():
+        if simulation.outcome == "DELAYED":
+            # The hold may have expired or a callback may have arrived during the wait.
+            booking_state, payment_state = session.execute(
+                select(Booking.state, PaymentAttempt.state).join(PaymentAttempt).where(Booking.id == booking_id)
+            ).one()
+        else:
+            event = CallbackInput.model_validate(simulation.model_dump())
+            result = apply_callback(session, event)
+            booking_state, payment_state = result.booking_state, result.payment_state
+        response = CheckoutResponse(booking_id=booking_id, hold_id=hold_id, expires_at=expires_at,
+                                    booking_state=booking_state, payment_state=payment_state, simulation=simulation)
         session.execute(
             update(CheckoutRequest)
             .where(CheckoutRequest.customer_id == customer_id, CheckoutRequest.key == idempotency_key)
-            .values(response=response.model_dump(mode="json"))
+            .values(response=response.model_dump(mode="json", exclude_none=True))
         )
     return response

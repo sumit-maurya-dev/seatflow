@@ -47,3 +47,18 @@ def organizers(client):
         assert login.status_code == 200
         accounts.append((registered.json()["id"], {"Authorization": "Bearer " + login.json()["access_token"]}))
     return accounts
+
+
+@pytest.fixture
+def held_seats(client, organizers):
+    owner, customer = organizers[0][1], organizers[1][1]
+    show = client.post("/events", headers=owner, json={
+        "title": "Checkout", "venue": "Hall", "starts_at": "2030-06-01T10:00:00Z",
+    }).json()
+    path = f"/events/{show['id']}"
+    seats = [client.post(f"{path}/seats", headers=owner, json={
+        "label": f"A{i}", "price_minor": price,
+    }).json() for i, price in enumerate([2_147_483_647, 125])]
+    hold = client.post(f"{path}/holds", headers=customer, json={"seat_ids": [s["id"] for s in seats]})
+    assert hold.status_code == 201
+    return hold.json()

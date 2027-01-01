@@ -4,7 +4,7 @@ from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.orm import Session
 
 from app.database import get_engine
-from app.holds import database_now
+from app.holds import database_now, mark_expired
 from app.models import EventSeat, Hold, HoldSeat
 
 
@@ -24,12 +24,11 @@ def expire_holds(session: Session, limit: int = 100) -> int:
     holds = session.scalars(select(Hold).where(Hold.id.in_(ids)).order_by(Hold.id)
                             .with_for_update().execution_options(populate_existing=True)).all()
     now = database_now(session)
-    expired = {hold.id for hold in holds if hold.state == "EXPIRED" or (hold.state == "ACTIVE" and hold.expires_at <= now)}
-    for hold in holds:
-        if hold.id in expired:
-            hold.state = "EXPIRED"
+    expired = [h for h in holds if h.state == "EXPIRED" or (h.state == "ACTIVE" and h.expires_at <= now)]
+    mark_expired(session, expired)
+    expired_ids = {h.id for h in expired}
     for seat in seats:
-        if seat.current_hold_id in expired:
+        if seat.current_hold_id in expired_ids:
             seat.current_hold_id = None
     session.flush()
     return len(expired)

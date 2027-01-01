@@ -94,7 +94,7 @@ class HoldResponse(BaseModel):
     id: UUID
     customer_id: UUID
     event_id: UUID
-    state: Literal["ACTIVE", "EXPIRED"]
+    state: Literal["ACTIVE", "EXPIRED", "CONSUMED", "RELEASED"]
     created_at: AwareDatetime
     expires_at: AwareDatetime
     seats: list[HoldSeatResponse]
@@ -110,16 +110,41 @@ class CheckoutInput(BaseModel):
 
 
 class SimulatedPayment(BaseModel):
+    event_id: UUID | None = None
     attempt_id: UUID
     amount_minor: int
     currency: Literal["INR"]
     outcome: Literal["SUCCEEDED", "FAILED", "DELAYED"]
 
 
+BookingState = Literal["PENDING", "CONFIRMED", "FAILED", "EXPIRED"]
+PaymentState = Literal["PENDING", "SUCCEEDED", "FAILED"]
+
+
 class CheckoutResponse(BaseModel):
     booking_id: UUID
     hold_id: UUID
     expires_at: AwareDatetime
-    booking_state: Literal["PENDING"]
-    payment_state: Literal["PENDING"]
+    booking_state: BookingState
+    payment_state: PaymentState
     simulation: SimulatedPayment
+
+
+class CallbackInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: UUID
+    attempt_id: UUID
+    amount_minor: int = Field(strict=True, ge=0, le=20 * 2_147_483_647)
+    currency: Literal["INR"]
+    outcome: Literal["SUCCEEDED", "FAILED"]
+
+
+class CallbackResponse(BaseModel):
+    event_id: UUID
+    attempt_id: UUID
+    booking_id: UUID
+    disposition: Literal["APPLIED", "DUPLICATE", "REDUNDANT", "CONFLICT"]
+    booking_state: BookingState
+    payment_state: PaymentState
+    refund_status: Literal["NONE", "REQUIRED"]

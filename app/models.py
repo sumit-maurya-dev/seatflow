@@ -60,7 +60,7 @@ class Hold(Base):
     __tablename__ = "holds"
     __table_args__ = (
         UniqueConstraint("id", "event_id", name="holds_id_event_key"),
-        CheckConstraint("state IN ('ACTIVE', 'EXPIRED')", name="holds_state_valid"),
+        CheckConstraint("state IN ('ACTIVE', 'EXPIRED', 'CONSUMED', 'RELEASED')", name="holds_state_valid"),
         CheckConstraint("expires_at > created_at", name="holds_expiry_after_creation"),
     )
 
@@ -93,7 +93,7 @@ class Booking(Base):
     __tablename__ = "bookings"
     __table_args__ = (
         UniqueConstraint("hold_id", name="bookings_hold_key"),
-        CheckConstraint("state = 'PENDING'", name="bookings_state_valid"),
+        CheckConstraint("state IN ('PENDING', 'CONFIRMED', 'FAILED', 'EXPIRED')", name="bookings_state_valid"),
         CheckConstraint("total_minor >= 0", name="bookings_total_nonnegative"),
         CheckConstraint("currency = 'INR'", name="bookings_currency_inr"),
     )
@@ -110,12 +110,30 @@ class PaymentAttempt(Base):
     __tablename__ = "payment_attempts"
     __table_args__ = (
         UniqueConstraint("booking_id", name="payment_attempts_booking_key"),
-        CheckConstraint("state = 'PENDING'", name="payment_attempts_state_valid"),
+        CheckConstraint("state IN ('PENDING', 'SUCCEEDED', 'FAILED')", name="payment_attempts_state_valid"),
+        CheckConstraint("refund_status = 'NONE' OR (refund_status = 'REQUIRED' AND state = 'SUCCEEDED')",
+                        name="payment_attempts_refund_valid"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     booking_id: Mapped[UUID] = mapped_column(ForeignKey("bookings.id", ondelete="RESTRICT"))
     state: Mapped[str] = mapped_column(String(10))
+    refund_status: Mapped[str] = mapped_column(String(10), server_default=text("'NONE'"))
+
+
+class PaymentCallback(Base):
+    __tablename__ = "payment_callbacks"
+    __table_args__ = (
+        CheckConstraint("outcome IN ('SUCCEEDED', 'FAILED')", name="payment_callbacks_outcome_valid"),
+        CheckConstraint("disposition IN ('APPLIED', 'REDUNDANT', 'CONFLICT')",
+                        name="payment_callbacks_disposition_valid"),
+    )
+
+    event_id: Mapped[UUID] = mapped_column(primary_key=True)
+    attempt_id: Mapped[UUID] = mapped_column(ForeignKey("payment_attempts.id", ondelete="RESTRICT"))
+    outcome: Mapped[str] = mapped_column(String(10))
+    disposition: Mapped[str] = mapped_column(String(10))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("clock_timestamp()"))
 
 
 class CheckoutRequest(Base):

@@ -3,11 +3,11 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.database import get_session
-from app.models import EventSeat, Hold, HoldSeat, User
+from app.models import Booking, EventSeat, Hold, HoldSeat, User
 from app.schemas import HoldInput, HoldResponse, MultiSeatHoldInput
 from app.security import get_current_user
 
@@ -18,6 +18,16 @@ CurrentUser = Annotated[User, Depends(get_current_user)]
 
 def database_now(session: Session):
     return session.scalar(select(func.clock_timestamp()))
+
+
+def mark_expired(session: Session, holds: list[Hold]):
+    """Caller has locked the seats and verified expiry under the hold locks."""
+    if not holds:
+        return
+    for hold in holds:
+        hold.state = "EXPIRED"
+    session.execute(update(Booking).where(Booking.hold_id.in_([h.id for h in holds]),
+                                          Booking.state == "PENDING").values(state="EXPIRED"))
 
 
 def allocate_seats(session: Session, customer_id: UUID, event_id: UUID, seat_ids: list[UUID]) -> Hold:
@@ -42,8 +52,7 @@ def allocate_seats(session: Session, customer_id: UUID, event_id: UUID, seat_ids
     for old in previous:
         if old.state != "EXPIRED" and not (old.state == "ACTIVE" and old.expires_at <= now):
             raise HTTPException(status_code=409, detail="One or more seats are already held")
-    for old in previous:
-        old.state = "EXPIRED"
+    mark_expired(session, previous)
     hold = Hold(customer_id=customer_id, event_id=event_id, state="ACTIVE",
                 created_at=now, expires_at=now + timedelta(minutes=5))
     session.add(hold)
@@ -86,18 +95,22 @@ def hold_detail(hold_id: UUID, session: DatabaseSession, user: CurrentUser):
     return hold
 
 
-def require_checkout_eligible(session: Session, customer_id: UUID, hold_id: UUID) -> Hold:
-    hold = session.scalar(select(Hold).where(Hold.id == hold_id, Hold.customer_id == customer_id))
-    if hold is None:
-        raise HTTPException(status_code=404, detail="Hold not found")
+def lock_allocation(session: Session, hold_id: UUID):
+    """Use the same seat-then-hold lock order for checkout and payment callbacks."""
     history = session.scalars(select(HoldSeat.seat_id).where(HoldSeat.hold_id == hold_id)).all()
     seats = session.scalars(select(EventSeat).where(EventSeat.id.in_(history)).order_by(EventSeat.id)
                             .with_for_update().execution_options(populate_existing=True)).all()
     hold = session.scalar(select(Hold).where(Hold.id == hold_id).with_for_update()
                           .execution_options(populate_existing=True))
-    now = database_now(session)
-    if (hold.state != "ACTIVE" or hold.expires_at <= now or not seats
-            or len(seats) != len(history) or any(seat.current_hold_id != hold_id for seat in seats)):
+    owns_all = bool(seats) and len(seats) == len(history) and all(s.current_hold_id == hold_id for s in seats)
+    return hold, seats, owns_all
+
+
+def require_checkout_eligible(session: Session, customer_id: UUID, hold_id: UUID) -> Hold:
+    if session.scalar(select(Hold.id).where(Hold.id == hold_id, Hold.customer_id == customer_id)) is None:
+        raise HTTPException(status_code=404, detail="Hold not found")
+    hold, _, owns_all = lock_allocation(session, hold_id)
+    if hold.state != "ACTIVE" or hold.expires_at <= database_now(session) or not owns_all:
         raise HTTPException(status_code=409, detail="Hold is expired or no longer owns every seat")
     return hold
 

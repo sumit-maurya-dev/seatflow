@@ -1,8 +1,7 @@
 # Booking state contract
 
-SeatFlow supports atomic holds, availability, explicit cleanup, and pending
-checkout with a local payment simulator. The transition tables also describe
-planned callback processing, confirmation, and cancellation.
+SeatFlow supports atomic holds, explicit cleanup, retry-safe checkout and
+confirmation through simulated payment callbacks. Cancellation remains planned.
 
 ## Current schema and availability
 
@@ -16,7 +15,8 @@ the current-hold reference must match a historical row for that exact seat.
 `GET /events/{event_id}/seats` is public. It returns seat IDs, event IDs, labels,
 prices, currency, and `available`. Availability is derived from the current hold
 and PostgreSQL statement time. An unallocated seat, an EXPIRED hold, or an ACTIVE
-hold whose expiry has passed is available. Live holds are unavailable. This read
+hold whose expiry has passed is available. Live holds and CONSUMED holds
+protect their seats. The latter stay unavailable after expiry. This read
 does not expire or clean up rows. An existing event with no seats returns `[]`;
 an unknown event returns 404. Results use lexical label order then seat ID
 (A1, A10, A2), limit 1-100 (default 20), and nonnegative offset. Responses use
@@ -53,9 +53,9 @@ the full request, so JSON whitespace and field order have no effect.
    inserts release the key and skip simulation. A new key cannot bypass the
    one-booking-per-hold constraint.
 3. Only the winner calls the simulator, with no open transaction. A short
-   second transaction saves the original 201 response as JSONB before sending
-   it. A simulator timeout produces a saved DELAYED outcome. Both lifecycle
-   states stay PENDING for every scenario. Applying a result is planned for Day 13.
+   second transaction applies any immediate callback and saves the original
+   201 response as JSONB before sending it. A simulator timeout produces a saved
+   DELAYED outcome. The attempt stays pending until a terminal result arrives.
 4. A duplicate compares the hold ID and scenario. Any change returns 409.
    A match replays the saved response without checking live eligibility again.
    This is a historical receipt. Cleanup and reacquisition can still expire the
@@ -68,11 +68,40 @@ A crash after the booking commits but before the response is saved can leave
 the result unavailable indefinitely. Retries never repeat the payment call.
 There is no automatic reconciliation or record expiry.
 
+## Callback transaction
+
+The local simulator delivers immediate terminal results in process. The
+HTTP endpoint requires a simulator key for delayed results and retries.
+Both use the same transaction logic. A checkout key identifies a customer's
+request. A callback event UUID identifies one simulator notification globally.
+
+1. Find the payment attempt's hold. Lock all its historical seats by ascending
+   UUID, then the hold, booking and payment attempt. Read fresh values. Reject
+   any mismatch with the booking's fixed total and currency.
+2. Insert the event ID, attempt ID, outcome and disposition into
+   `payment_callbacks`. The primary key prevents duplicate processing. A
+   repeated ID for the same attempt and outcome returns DUPLICATE. Reusing it
+   for another attempt or outcome returns 409. A new ID reporting a settled
+   result is recorded as REDUNDANT or CONFLICT without changing any state.
+3. For the first result, sample PostgreSQL time after locking. Confirm only
+   a PENDING booking with successful payment, an ACTIVE unexpired hold and
+   ownership of the entire nonempty seat set. Keep the current allocation
+   pointers and mark the hold CONSUMED. No later cleanup can release those seats.
+4. If the deadline passed, expire the booking and hold. Cleanup and seat
+   reassignment also expire a pending booking while its payment may remain
+   pending. Before expiry, a decline or lost allocation fails a pending
+   booking and releases the hold. Clear only pointers still owned by this
+   hold. A successful payment without confirmation requires refund review.
+
+The event and all state changes commit or roll back together. A declined
+attempt followed by a contradictory success remains FAILED. Its conflict
+record is available for review. The first accepted success after expiry
+instead settles a pending payment as SUCCEEDED and sets refund status REQUIRED.
+
 ## States and transitions
 
-The database currently accepts ACTIVE and EXPIRED holds and only PENDING
-bookings and payment attempts. Other transitions below describe planned
-behavior and require further migrations and tests.
+Migration `0008` enables the following transitions except those involving
+CANCELLED. Cancellation requires a later migration.
 
 | Record | From | To | Condition and effect |
 | --- | --- | --- | --- |
@@ -82,7 +111,7 @@ behavior and require further migrations and tests.
 | Hold | ACTIVE | RELEASED | Explicit abandonment/cancellation or terminal checkout failure; release only this hold's allocations |
 | Booking | absent | PENDING | Owner starts checkout for a valid ACTIVE hold, preserving its seat snapshots and recording the total, currency and payment attempt |
 | Booking | PENDING | CONFIRMED | Recorded successful payment, unexpired hold, and every allocation still owned by that hold |
-| Booking | PENDING | FAILED | Terminal payment failure; release the associated ACTIVE hold |
+| Booking | PENDING | FAILED | Payment failure or lost allocation before expiry releases the associated ACTIVE hold |
 | Booking | PENDING | EXPIRED | Hold/checkout deadline reached; no confirmation permitted |
 | Booking | PENDING | CANCELLED | Customer cancels before confirmation; release its hold |
 | Booking | CONFIRMED | CANCELLED | Owner cancels; release its allocations and record simulated refund requirement atomically |
@@ -115,10 +144,10 @@ already be expired or cancelled while its payment attempt is still pending.
 - A late authoritative success is recorded as payment SUCCEEDED, but an expired,
   failed, or cancelled booking stays terminal. Never reclaim released seats.
   Record a separate simulated refund requirement for that successful payment.
-- A successful payment followed by cancellation also requires a simulated full
-  refund. The planned refund status is NONE -> REQUIRED -> REFUNDED, separate
-  from the payment outcome. Repeated cancellation/callback/refund processing
-  cannot create another logical refund. This simulator never transfers money.
+- Refund status lives on the payment attempt. It starts at NONE and can be
+  REQUIRED only for SUCCEEDED payments. Repeated callbacks cannot create an
+  additional refund requirement. Cancellation and refund execution remain
+  planned. This simulator never transfers money.
 
 ## Schema responsibilities
 
@@ -127,10 +156,10 @@ already be expired or cancelled while its payment attempt is still pending.
 | Hold (implemented) | Customer, event, state, database-clock expiry and creation time |
 | HoldSeat (implemented) | Historical requested seats and fixed price/currency snapshots; one row per requested seat |
 | EventSeat current allocation reference (implemented) | One authoritative current hold reference per seat, changed under a seat-row lock |
-| Booking (implemented) | One hold, PENDING state, total, currency and creation time. Its HoldSeat rows supply the fixed seat prices |
-| PaymentAttempt (implemented) | Attempt ID, booking and PENDING state. Terminal results and refund status are planned |
+| Booking (implemented) | One hold, booking state, total, currency and creation time. Its HoldSeat rows supply the fixed seat prices |
+| PaymentAttempt (implemented) | Attempt ID, booking, payment state and separate refund status |
 | CheckoutRequest (implemented) | Customer and key, original hold and scenario, saved checkout response |
-| Processed callback | Unique simulator event ID; deduplicated in the same transaction as state changes |
+| PaymentCallback (implemented) | Global event UUID, attempt, reported outcome, disposition and receipt time |
 | OutboxEvent | Committed booking transition and eventual confirmation work persisted together |
 
 The current allocation reference identifies the hold that owns the
@@ -169,7 +198,9 @@ after conflicts or rollback. A lock-chain test blocks the higher UUID and shows
 that reversed input has already locked the lower UUID. Day 10 tests cover the
 expiry guard and explicit cleanup under competing locks. Day 11 tests repeat
 the guard during checkout and check rollback on a payment insert failure.
-Confirmation races and recovery remain deferred.
+Day 13 tests observe competing delivery transactions and both orders of a
+race between confirmation and partial seat reassignment. Recovery from a
+lost result remains deferred.
 
 ## Current allocation transaction
 
@@ -193,7 +224,8 @@ rows retain their customer and prices after the current allocation changes.
 
 Explicit cleanup (`python -m app.cleanup --limit 100`) selects a bounded candidate
 batch, locks all historical seat rows globally by UUID, then candidate holds by
-UUID, and resamples database time. It clears only pointers still belonging to
+UUID, and resamples database time. It expires pending bookings for elapsed
+holds and clears only pointers still belonging to
 expired candidates. Candidate selection can be stale; lock-time rechecks and
 pointer comparisons preserve intervening allocations. Batch changes commit
 together; failure rolls them back. No scheduler is configured.

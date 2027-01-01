@@ -1,8 +1,8 @@
 # SeatFlow
 
 An event-ticket booking backend built with Python, FastAPI, and PostgreSQL.
-Customers can hold fixed-price seats at organizer-owned events and start a
-pending checkout. Payments are simulated locally. Confirmation is still planned.
+Customers can hold fixed-price seats at organizer-owned events and confirm a
+booking through a local payment simulator. No money moves.
 All current functionality runs locally without paid services.
 
 ## Setup
@@ -183,7 +183,7 @@ lexically by label then seat ID (for example A1, A10, A2). Responses use
 Reading availability does not reserve a seat or promise a later allocation.
 See [the booking state contract](docs/booking-states.md) for the current schema,
 planned hold/booking/payment transitions, expiry and late-payment policy, and
-the tests required before those guarantees can be claimed. Schema head is `0007`.
+the tests required before those guarantees can be claimed. Schema head is `0008`.
 
 ## Single-seat holds
 
@@ -203,8 +203,9 @@ live allocation 409. Repeating creation is not idempotent and cannot extend a ho
 
 SELECT FOR UPDATE serializes competing requests for the same seat. Hold history,
 price snapshots, and the current allocation pointer commit or roll back together.
-At or after expiry, another request may mark the old hold EXPIRED and replace its
-allocation under the same lock. Reads do not clean up state, so an elapsed hold
+At or after expiry, another request may mark an ACTIVE hold EXPIRED and replace
+its allocation under the same lock. A CONSUMED hold protects confirmed seats
+beyond the original deadline. Reads do not clean up state, so an elapsed hold
 can still report stored state ACTIVE while its deadline makes it ineffective.
 Availability remains advisory and cannot guarantee a later hold.
 
@@ -252,8 +253,9 @@ Run cleanup explicitly from the project directory:
 
 One invocation processes at most 100 candidate holds in one transaction. Repeat
 to drain more work. It samples PostgreSQL time after acquiring sorted seat then
-hold locks, marks elapsed ACTIVE holds EXPIRED, and clears only seat references
-still pointing to those expired holds. Historical rows are retained. Previously
+hold locks, expires elapsed ACTIVE holds and their pending bookings, and
+clears only seat references still pointing to those expired holds. Historical
+rows are retained. Previously
 expired holds with remaining references are also cleaned; newer allocations are
 preserved. Repeated runs are safe. There is no public cleanup endpoint or scheduler;
 the command uses local database credentials. No schema change is required.
@@ -262,9 +264,9 @@ Tests control the internal database-clock sampling function (never an API input)
 for just-before/equal/after expiry. PostgreSQL race tests observe real lock waits
 between cleanup and eligibility checks, and cleanup versus reallocation.
 
-## Pending checkout and simulated payments
+## Checkout and simulated payments
 
-Apply migration `0007` with `alembic upgrade head`. As the customer who owns
+Apply migration `0008` with `alembic upgrade head`. As the customer who owns
 the hold, send a Bearer token and one `Idempotency-Key` header. Generate a new
 key for each checkout and keep it for retries. A UUID works well.
 
@@ -279,25 +281,24 @@ Content-Type: application/json
 
 | Scenario | `simulation.outcome` | Local simulator behavior |
 | --- | --- | --- |
-| `success` | `SUCCEEDED` | Returns a simulated approval |
-| `failure` | `FAILED` | Returns a simulated decline |
-| `delay` | `DELAYED` | Waits 250 ms and returns no final decision |
+| `success` | `SUCCEEDED` | Confirms only if the hold is live and owns every seat |
+| `failure` | `FAILED` | Fails a live booking and releases its seats |
+| `delay` | `DELAYED` | Waits 250 ms and leaves the attempt pending for a callback |
 
-HTTP 201 means the server created a booking and payment attempt. Both remain
-`PENDING` in all three cases. The response includes the booking ID, hold ID,
-original expiry, both states, and a `simulation` object with the attempt ID,
-amount in paise, currency and outcome. A simulator timeout also maps to
-`DELAYED`. No money moves, and no scenario confirms or releases a seat.
+HTTP 201 means SeatFlow created a booking and payment attempt. Check
+`booking_state` for confirmation. The response includes both states, booking ID,
+hold ID, original expiry and a `simulation` object with the attempt ID, amount
+in paise, currency and outcome. Immediate results include an event UUID.
+A simulator timeout maps to `DELAYED`.
 
-New checkout requests recheck every seat and sum the hold's price snapshots. SeatFlow commits
-the pending records together before calling the simulator. Other transactions
-can reclaim expired seats during the wait. The original hold deadline still
-applies even if the booking remains pending afterward.
+New checkouts recheck every seat and sum the hold's price snapshots. SeatFlow
+commits the pending records before calling the simulator. Other transactions
+can reclaim expired seats during the wait. Immediate results use the same
+callback handler as delayed payments and recheck expiry under fresh locks.
 
 Missing authentication returns 401. A new checkout returns 404 for a missing
 hold or another customer's hold and 409 for an expired hold or lost seats.
 Invalid scenarios and extra fields such as a price or customer ID return 422.
-Payment callbacks, reconciliation, and confirmation are still planned.
 
 ### Retrying a checkout
 
@@ -321,3 +322,55 @@ Retry with the same key and body. An interruption before the response is
 saved can leave that checkout at 202 indefinitely. No automatic recovery
 or key expiry is configured. Bookings created before migration `0007` have
 no key to replay.
+
+## Delivering a simulated payment callback
+
+Immediate success and failure run locally during checkout. To resolve a delay
+or demonstrate a repeated delivery, enable `POST /payments/callbacks` by setting
+`SIMULATOR_CALLBACK_KEY` in private `.env` and restarting the app. Generate an
+independent key using `python -c "import secrets; print(secrets.token_hex(32))"`.
+Keep this key private. Customer login tokens do not authorize callbacks.
+The HTTP endpoint returns 503 when the configured key is absent or shorter
+than 32 characters, and 401 for missing or wrong credentials.
+
+For a delayed checkout, copy the attempt ID, amount and currency from
+`simulation`. Make a fresh event UUID with `python -c "import uuid; print(uuid.uuid4())"`.
+Use the same UUID and body when redelivering the event. For an immediate
+result, the entire `simulation` object is already a valid callback body.
+
+```http
+POST /payments/callbacks
+X-Simulator-Key: <private simulator key>
+Content-Type: application/json
+
+{
+  "event_id": "6d305275-2567-42e5-b0ea-8463e448b52b",
+  "attempt_id": "<attempt UUID>",
+  "amount_minor": 12500,
+  "currency": "INR",
+  "outcome": "SUCCEEDED"
+}
+```
+
+Only `SUCCEEDED` and `FAILED` are terminal outcomes. A valid delivery returns
+200 with both states, `refund_status` and the event disposition.
+
+| Disposition | Meaning |
+| --- | --- |
+| `APPLIED` | The first terminal result settled this payment attempt |
+| `DUPLICATE` | SeatFlow already processed this event ID and result |
+| `REDUNDANT` | A new event ID repeated the settled outcome |
+| `CONFLICT` | A new event ID contradicted it and was recorded for review |
+
+An unknown attempt returns 404. Changing a known event's outcome or attempt,
+or sending a different amount, returns 409. Invalid fields return 422.
+Success at or after expiry leaves the booking EXPIRED and marks the payment
+SUCCEEDED with refund status REQUIRED. This flag is for simulated review only.
+The callback cannot reclaim seats from another customer. Retrying checkout
+still returns the original receipt, even after a callback changes the booking.
+Cancellation, booking history and refund execution are outside the current API.
+
+Migration `0008` preserves existing pending records and checkout receipts.
+It does not automatically apply older simulation results. Downgrading to
+`0007` fails if existing states cannot be represented by the older schema.
+Use a disposable database for migration round trips.

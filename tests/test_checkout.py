@@ -6,32 +6,21 @@ from sqlalchemy import event, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app import checkout, holds
-from app.models import Booking, CheckoutRequest, EventSeat, Hold, PaymentAttempt
+from app.models import Booking, CheckoutRequest, EventSeat, Hold, PaymentAttempt, PaymentCallback
 
 
 def keyed(headers, key="checkout-1"):
     return {**headers, "Idempotency-Key": key}
 
 
-@pytest.fixture
-def held_seats(client, organizers):
-    owner, customer = organizers[0][1], organizers[1][1]
-    show = client.post("/events", headers=owner, json={
-        "title": "Checkout", "venue": "Hall", "starts_at": "2030-06-01T10:00:00Z",
-    }).json()
-    path = f"/events/{show['id']}"
-    seats = [client.post(f"{path}/seats", headers=owner, json={
-        "label": f"A{i}", "price_minor": price,
-    }).json() for i, price in enumerate([2_147_483_647, 125])]
-    hold = client.post(f"{path}/holds", headers=customer, json={"seat_ids": [s["id"] for s in seats]})
-    assert hold.status_code == 201
-    return hold.json()
-
-
-@pytest.mark.parametrize("scenario,outcome", [
-    ("success", "SUCCEEDED"), ("failure", "FAILED"), ("delay", "DELAYED"),
+@pytest.mark.parametrize("scenario,outcome,booking_state,hold_state", [
+    ("success", "SUCCEEDED", "CONFIRMED", "CONSUMED"),
+    ("failure", "FAILED", "FAILED", "RELEASED"),
+    ("delay", "DELAYED", "PENDING", "ACTIVE"),
 ])
-def test_checkout_uses_hold_prices_and_stays_pending(client, organizers, held_seats, db_session, scenario, outcome):
+def test_checkout_uses_hold_prices_and_applies_terminal_results(
+    client, organizers, held_seats, db_session, scenario, outcome, booking_state, hold_state,
+):
     hold_id = UUID(held_seats["id"])
     # Even a later inventory price change must not change the agreed price.
     db_session.execute(update(EventSeat).where(EventSeat.current_hold_id == hold_id).values(price_minor=1))
@@ -45,16 +34,24 @@ def test_checkout_uses_hold_prices_and_stays_pending(client, organizers, held_se
     payment = db_session.get(PaymentAttempt, UUID(data["simulation"]["attempt_id"]))
     assert booking.hold_id == hold_id and payment.booking_id == booking.id
     assert data["hold_id"] == held_seats["id"]
-    assert data["booking_state"] == booking.state == "PENDING"
-    assert data["payment_state"] == payment.state == "PENDING"
+    assert data["booking_state"] == booking.state == booking_state
+    assert data["payment_state"] == payment.state == ("PENDING" if scenario == "delay" else outcome)
+    assert payment.refund_status == "NONE"
     assert data["simulation"]["outcome"] == outcome
     assert data["simulation"]["amount_minor"] == booking.total_minor == 2_147_483_772
     assert data["simulation"]["currency"] == booking.currency == "INR"
     assert data["expires_at"] == held_seats["expires_at"]
     retry = client.post(path, json={"scenario": scenario}, headers=headers)
     assert retry.status_code == 201 and retry.json() == data
-    assert client.get(f"/holds/{hold_id}", headers=organizers[1][1]).json() == held_seats
-    assert all(db_session.get(EventSeat, UUID(s["seat_id"])).current_hold_id == hold_id for s in held_seats["seats"])
+    assert client.get(f"/holds/{hold_id}", headers=headers).json() == {**held_seats, "state": hold_state}
+    pointer = None if scenario == "failure" else hold_id
+    assert all(db_session.get(EventSeat, UUID(s["seat_id"])).current_hold_id == pointer for s in held_seats["seats"])
+    callbacks = db_session.scalars(select(PaymentCallback).where(PaymentCallback.attempt_id == payment.id)).all()
+    if scenario == "delay":
+        assert not callbacks
+    else:
+        assert [str(row.event_id) for row in callbacks] == [data["simulation"]["event_id"]]
+        assert callbacks[0].disposition == "APPLIED"
 
 
 def test_checkout_requires_owner_and_only_accepts_scenario(client, organizers, held_seats, db_session, monkeypatch):
